@@ -1,0 +1,15 @@
+# Features
+
+| Feature | State | Issue |
+|---|---|---|
+| flow queueing with CoDel per flow (RFC 8289) and ECN marking, one scheduler core per direction | done | #1 |
+| L4S marking step for ECT(1) frames (RFC 9331) | done | #1 |
+| per-device fairness: round robin over LAN hosts, the kernel's device stamp for IPv4 uploads | done | #1 |
+| conservative ACK filter, up and down | done | #1 |
+| pacing just under the line rate, token bucket with an exact long-run rate | done | #1 |
+| longest-queue drop and overload CE marking near the cap | done | #1 |
+| frames in two 4 MiB DRAM chunks (HPDMA head copies), packet SRAM pool without them | done | #1 |
+| Wi-Fi (WDMA) and MTK-tagged GDM ports through the AQM (info ports) | done | #1 |
+| watchdog reload from every core, TX self-recovery, RX drain after stop | done | #1 |
+| host unit tests of aqm.c and parse.h over both buffer layouts | done | #1 |
+| reproducible images (SOURCE_DATE_EPOCH in the image header) | done | #1 |

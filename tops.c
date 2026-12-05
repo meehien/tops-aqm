@@ -1,0 +1,1645 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * tops.c: tops-aqm on the MT7988 TOPS cores (README.md). One source, two images: the offload image (cores 0-3, role
+ * from PRID) and the management image (-DMGMT). No data sections: all state lives at fixed addresses (DTCM, cluster
+ * L2). Every wait on hardware is bounded by CCOUNT.
+ *
+ * Roles: offload 0/1 = RX rings 0+1 / 2+3 (parse, classify, hand over), offload 2/3 = upload / download scheduler
+ * (aqm.c, pacing, CE rewrite), management = host commands, TDMA set-up and stop, the only writer of the TX ring.
+ */
+#include "aqm.h"
+#include "parse.h"
+
+#define MHZ		800u
+#define DTCM		0x40000000u
+#define NETSYS		0x15100000u
+#define TDMA(r)		(NETSYS + 0x6000u + (r))
+#define TX_BASE		TDMA(0x000)
+#define TX_CNT		TDMA(0x004)
+#define TX_CTX		TDMA(0x008)
+#define TX_DTX		TDMA(0x00c)
+#define RX_BASE(n)	TDMA(0x100 + 0x10 * (n))
+#define RX_CNT(n)	TDMA(0x104 + 0x10 * (n))
+#define RX_CRX(n)	TDMA(0x108 + 0x10 * (n))
+#define GLO_CFG		TDMA(0x204)
+#define RST_IDX		TDMA(0x208)
+#define INT_STA		TDMA(0x220)
+#define TX_XDMA_FIFO	TDMA(0x238)
+#define RX_XDMA_FIFO	TDMA(0x23c)
+#define PREF_TX		TDMA(0x2d0)
+#define PREF_TX_FIFO	TDMA(0x2d4)
+#define PREF_RX		TDMA(0x2dc)
+#define PREF_RX_FIFO0	TDMA(0x2e0)
+#define PREF_SIDX	TDMA(0x2e4)
+#define WRBK_TX		TDMA(0x300)
+#define WRBK_TX_FIFO	TDMA(0x304)
+#define WRBK_RX		TDMA(0x344)
+#define WRBK_RX_FIFO(x)	TDMA(0x348 + 4 * (x))
+#define WRBK_SIDX	TDMA(0x388)
+#define PREF_RX_FIFO1	TDMA(0x3ec)
+#define PSE_OQ_TDMA	(NETSYS + 0x01b4u)	/* PSE OQ status 5: port 10 in bits 11:0 (pages) */
+
+#define PREF_EN		(1u << 0)
+#define PREF_BUSY	(1u << 1)
+#define WRBK_EN		(1u << 30)
+#define WRBK_BUSY	(1u << 0)
+#define XDMA_TX_CLR	((1u << 0) | (1u << 4) | (1u << 8) | (1u << 12))
+#define XDMA_RX_CLR	(XDMA_TX_CLR | (1u << 15) | (1u << 18) | (1u << 21))
+#define SIDX_CLR	(1u | (0xfu << 4))
+#define GLO_TX_EN	(1u << 0)
+#define GLO_TX_BUSY	(1u << 1)
+#define GLO_RX_EN	(1u << 2)
+#define GLO_RX_BUSY	(1u << 3)
+#define D_DDONE		(1u << 31)
+#define D_LS0		(1u << 30)
+#define D_LEN(l)	(((l) & 0xffffu) << 8)
+#define D_GETLEN(w)	(((w) >> 8) & 0xffffu)
+
+/*
+ * packet buffers: 682 buffers of 1536 bytes in the packet SRAM, which both RX cores share. At start core 0 owns ids
+ * 0-324 and core 1 owns 325-649. Ids 650-681 hold the management core's test frames (command 0x23). A buffer that
+ * comes free (sent, or dropped) goes to the RX core with fewer free buffers at that moment (ret_to()), so traffic that
+ * arrives on one core's rings can use the whole pool.
+ */
+#define PKTBASE		0x09700000u
+#define BUFSZ		0x600u
+#define NBUF		650u
+#define NINJ		32u
+#define NPKTBUF		(NBUF + NINJ)	/* every buffer in the packet SRAM */
+/*
+ * Containment: every address handed to the TDMA, and every core access to a frame, comes from PKT(). The TDMA is a
+ * bus master with no IOMMU in front of it, and id * BUFSZ in 32 bits could point anywhere in the low 4 GB (DRAM
+ * from 0x40000000) if an id were ever corrupted; out of range ids therefore map to buffer 0, so no descriptor can
+ * point outside the packet SRAM. One compare per frame.
+ */
+typedef char pkt_pool_in_sram[(PKTBASE + NPKTBUF * BUFSZ <= 0x09800000u) ? 1 : -1];
+
+/*
+ * DRAM buffers: with two 4 MiB DRAM chunks from the host (command 0x1c) the frames live
+ * in DRAM, 4064 buffers of 2 KiB (ids 0-2047 in chunk 0, 2048-4063 in chunk 1), and the packet SRAM holds per id a
+ * 96-byte copy of the frame's head (HDR, made by HPDMA when the frame arrives; the parser reads 96 bytes at most), the
+ * scheduler's 16-byte record (REC) and the 20 RX info words (INFO); the 32 test frames (ids 4064-4095) stay in SRAM.
+ * The cores never load from DRAM; only the TDMA and HPDMA touch it, and every address they get comes from PKT(), which
+ * cannot leave the two chunks (or the SRAM test frames): ids are bounded, and a chunk address is taken only if it is
+ * page aligned and the chunk lies in DRAM below 4 GiB, [0x40000000, 0xffc00000] (chunk_ok(), checked by the
+ * management core when it gets it and by every core again at start). Page alignment is enough (a chunk is only ever
+ * added to); a 4 MiB block from CMA is aligned to CONFIG_CMA_ALIGNMENT (1 MiB by default), not to its size.
+ */
+#define DNBUF		4064u
+#define DNID		(DNBUF + NINJ)		/* 4096 */
+#define DCHUNK		0x400000u
+#define DHDR		0x09700000u		/* 128 bytes per id (96 used) */
+#define DREC		0x09780000u		/* 16 bytes per id: struct aqm_pkt */
+#define DINFO		0x09790000u		/* 20 bytes per id */
+#define DINJ		0x097a4000u		/* the 32 test frames, BUFSZ each */
+#define HDRLEN		96u
+#define WBLEN		64u			/* written back after marking: the IP header lies in bytes 14-61 */
+typedef char dram_layout[(DHDR + DNID * 128u <= DREC && DREC + DNID * 16u <= DINFO && DINFO + DNID * 20u <= DINJ &&
+			  DINJ + NINJ * BUFSZ <= 0x09800000u && DNBUF == 2 * 2048u - NINJ) ? 1 : -1];
+
+/* per core, at a fixed place in its DTCM (above the scheduler state, below the stack); filled by pool_load() */
+struct pool {
+	u32 dram;	/* 1: frames in DRAM (D3); 0: frames in the packet SRAM */
+	u32 ch[2];	/* the DRAM chunks */
+	u32 nbuf;	/* buffers for traffic: ids 0..nbuf-1; test frames: nbuf..nbuf+NINJ-1 */
+	u32 own0;	/* RX core 1 owns ids own0..nbuf-1 at start, core 0 the ids below own0 */
+	u32 hp;		/* this core's HPDMA channel (cluster instance, channel = core) */
+	u32 hp_err;	/* HPDMA jobs that did not finish in time */
+};
+#define POOL		((struct pool *)(DTCM + 0x6800))
+
+static inline u32 chunk_ok(u32 a)
+{
+	return !(a & 0xfffu) && a >= 0x40000000u && a <= 0x100000000ull - DCHUNK;
+}
+
+static inline u32 PKT(u32 id)
+{
+	struct pool *p = POOL;
+
+	if (!p->dram)
+		return PKTBASE + (id < NPKTBUF ? id : 0) * BUFSZ;
+	if (id >= DNID)
+		id = 0;
+	if (id >= DNBUF)
+		return DINJ + (id - DNBUF) * BUFSZ;
+	return p->ch[(id >> 11) & 1] + ((id & 2047u) << 11);
+}
+
+/*
+ * Return rings (freed buffer ids back to RX core c from producer p) have no fullness check: they cannot overflow
+ * because a ring holds at least as many entries as there are buffers, and an id is in one place at a time. 1024
+ * entries in L2 are therefore enough for the 682 SRAM buffers. The 4096 DRAM ids need 4096 entries in the packet SRAM,
+ * because with 1024 the idle RX core's hand-overs wrapped the ring, ids came out twice and the queues broke.
+ */
+#define DRETQ		0x097b0000u		/* 8 rings x 4096 x 4 bytes, up to 0x097d0000 */
+#define DRQN		4096u
+typedef char dretq_fits[(DRETQ >= DINJ + NINJ * BUFSZ && DRETQ + 8u * DRQN * 4u <= 0x09800000u &&
+			 DRQN >= DNID) ? 1 : -1];
+
+/* where the cores read the frame's head: the frame itself in SRAM, else its copy */
+static inline u32 HDR(u32 id)
+{
+	return POOL->dram ? DHDR + (id & (DNID - 1)) * 128u : PKT(id);
+}
+#define C_FREE(c)	(0x09818800u + 0x40u * (c))	/* free buffers of RX core c (it publishes them) */
+#define C_BACKLOG(d)	(0x09818900u + 0x40u * (d))	/* frames queued in scheduler d */
+static inline u32 ret_to(void)
+{
+	return *(volatile u32 *)C_FREE(0) <= *(volatile u32 *)C_FREE(1) ? 0u : 1u;
+}
+
+/* rings in cluster L2 */
+#define NRX		4
+#define RXN		32
+#define TXN		256
+#define RXRING(n)	(0x09810000u + (n) * 0x400u)
+#define TXRING		0x09814000u
+
+/* control block */
+#define CTL		0x09818000u
+#define C_GO		(CTL + 0x000)
+#define C_STOP		(CTL + 0x040)	/* 1: RX cores stop taking frames, 2: schedulers flush, 3: all idle */
+#define C_EPOCH		(CTL + 0x080)	/* statistics epoch: the schedulers reset their maxima when it changes */
+#define C_READY(c)	(CTL + 0x100 + 0x40 * (c))	/* core c running (1) / stopped (2) */
+#define C_CFG		(CTL + 0x400)	/* struct shcfg */
+/* queue indices, one 64-byte line each */
+#define IDX(k)		(0x09819000u + 0x40u * (k))
+#define RXQ_H(c, d)	IDX((c) * 2 + (d))
+#define RXQ_T(c, d)	IDX(4 + (c) * 2 + (d))
+#define TXQ_H(d)	IDX(8 + (d))
+#define TXQ_T(d)	IDX(10 + (d))
+#define RET_H(c, p)	IDX(12 + (c) * 4 + (p))	/* producers: 0 mgmt (sent), 1/2 schedulers (dropped), 3 the other RX core */
+#define RET_T(c, p)	IDX(20 + (c) * 4 + (p))
+#define NIDX		28
+#define QN		1024u
+#define RXQ(c, d)	(0x09820000u + ((c) * 2 + (d)) * 0x4000u)	/* 16-byte entries */
+#define TXQ(d)		(0x09830000u + (d) * 0x2000u)			/* 8-byte entries */
+#define RETQ(c, p)	(0x09834000u + ((c) * 4 + (p)) * 0x1000u)	/* 4-byte entries, up to 0x0983bfff */
+#define STATS(c)	(0x0983c000u + (c) * 0x100u)
+/*
+ * RX words 5-7 of each frame for a WDMA (Wi-Fi) port, by buffer id: the PPE puts the frame's Wi-Fi info into the PSE
+ * header, the TDMA shows it in these words, and TX words 5-7 come out in the same words again (measured): the
+ * TX owner hands them back so that QDMA -> WDMA gets them. Up to 0x0983e800.
+ */
+/* entry n of return ring (c, p) */
+#define RETE(c, p, n)	(POOL->dram ? DRETQ + ((c) * 4u + (p)) * (DRQN * 4u) + ((n) & (DRQN - 1)) * 4u : \
+			 RETQ(c, p) + ((n) % QN) * 4u)
+#define RXINFO_L2(id)	(0x0983c800u + ((id) < NPKTBUF ? (id) : 0) * 20u)	/* 682 buffers: up to 0x0983fd48 */
+#define RXINFO(id)	(POOL->dram ? DINFO + ((id) & (DNID - 1)) * 20u : RXINFO_L2(id))	/* w2, w4, w5, w6, w7 */
+#define INFO_PORT(p)	(CFG->info_ports & (1u << (p)))
+#define S_RX_INFO	16	/* words 16-20 of STATS(c): RX w2, w4, w5, w6, w7 of the last frame for an info port */
+#define S_RX_W2UP	21	/* RX words 2 and 3 of the last upload frame (where tops_entry shows) */
+#define S_RX_W3UP	22
+#define S_RX_HPERR	23	/* DRAM mode: head copies (HPDMA) not done in time: frame dropped */
+#define S_RX_LATE	24	/* frames that arrived after the stop: dropped, buffer posted again */
+#define S_RX_STALE	25	/* DRAM mode, IPv4: head copy whose IP length does not fit the frame length */
+#define S_RX_STALEFIX	26	/* ... and a second copy that does: the first one ran ahead of the frame's data */
+
+/* mailbox */
+#ifdef MGMT
+#define TO_AP_SET	0x0911021cu
+#define TO_AP_MSG	0x09110224u
+#define FROM_AP_SET	0x09110200u
+#define FROM_AP_CLR	0x09110204u
+#define FROM_AP_MSG	0x09110208u
+#define TO_STRIDE	0u
+#define FROM_STRIDE	0u
+#else
+#define TO_AP_SET	0x09610240u
+#define TO_AP_MSG	0x09610248u
+#define FROM_AP_SET	0x09610b00u
+#define FROM_AP_CLR	0x09610b04u
+#define FROM_AP_MSG	0x09610b08u
+#define TO_STRIDE	0x200u
+#define FROM_STRIDE	0x40u
+#endif
+#define MSG_TOPS_LIVE	0x400u
+#define MSG_TOPS_STOP	0x401u
+
+/* configuration shared by the management core (writer) and the others (read at each start) */
+struct shcfg {
+	u32 wan_port, rate_up, rate_down, target_us, interval_us, l4s_us, feat, cap, overhead;
+	u32 qid[16];		/* QID per final PSE port, 0xff = the entry's own */
+	u32 info_ports;		/* final ports that get the frame's PSE info back (WDMA, MTK-tagged GDM) */
+	u32 w4_copy;		/* bits of RX word 4 handed back to those ports */
+	u32 chunk[2];		/* DRAM chunks from the host (0: none; both set: frames in DRAM) */
+	u32 cap_req;		/* command 0x18 (0: the default of the pool in use) */
+};
+#define CFG		((volatile struct shcfg *)C_CFG)
+
+/* DTCM layout: words 0-127 for results/statistics (read by the host with debugfs mem), aqm state from 0x400 */
+#define OUTW		((volatile u32 *)DTCM)
+#define ACFG		((struct aqm_cfg *)(DTCM + 0x200))	/* schedulers: 284 bytes, below 0x400 */
+#define QSTATE		((struct aqm *)(DTCM + 0x400))
+/* the aqm state must end well below the stack (top of DTCM, 0x40008000; the RX cores need about 3 KiB of it) */
+typedef char aqm_fits[(0x200 + sizeof(struct aqm_cfg) <= 0x400 && 0x400 + sizeof(struct aqm) <= 0x6800) ? 1 : -1];
+
+static inline u32 ccount(void)
+{
+	u32 v;
+
+	__asm__ volatile("rsr.ccount %0" : "=a"(v) : : "memory");
+	return v;
+}
+
+static inline u32 prid(void)
+{
+	u32 v;
+
+	__asm__ volatile("rsr.prid %0" : "=a"(v));
+	return v;
+}
+
+static inline void memw(void)
+{
+	__asm__ volatile("memw" ::: "memory");
+}
+
+static inline u32 rd(u32 a)
+{
+	return *(volatile u32 *)a;
+}
+
+static inline void wr(u32 a, u32 v)
+{
+	*(volatile u32 *)a = v;
+}
+
+/*
+ * NPU watchdog of each core (mtk-npu TOP_WDT_MODE 0x09112000, CLUST_WDT_MODE(x) 0x09612000 + 0x100 * x, mode 0x2d):
+ * +0x18 counts down at 26 MHz, from 0xffffffff after a core reset (165 s). Writing 0x1971 to +0x08 reloads it to
+ * about 0x07ff0000 (5.2 s; measured on an R4). If it runs out, mtk-npu's IRQ stops the AQM and restarts the
+ * program, which is why every core reloads its own every 250 ms from the loop it sits in.
+ */
+#define WDT_KEY		0x1971u
+#define WDT_RESTART(c)	((c) == 4 ? 0x09112008u : 0x09612008u + 0x100u * (c))
+#define WDT_EVERY	(250000u * MHZ)
+
+static inline void wdt_kick(u32 core, u32 *last)
+{
+	u32 now = ccount();
+
+	if (now - *last > WDT_EVERY) {
+		*last = now;
+		wr(WDT_RESTART(core), WDT_KEY);
+	}
+}
+
+u32 rdw(u32 a)
+{
+	return rd(a);
+}
+
+void wrw(u32 a, u32 v)
+{
+	wr(a, v);
+}
+
+static void to_host(u32 core, u32 msg1, u32 msg2)
+{
+	u32 t0 = ccount();
+
+	while (rd(TO_AP_SET + core * TO_STRIDE) && ccount() - t0 < 100000u * MHZ)
+		;
+	wr(TO_AP_MSG + core * TO_STRIDE, 0);
+	wr(TO_AP_MSG + core * TO_STRIDE + 4, msg1);
+	wr(TO_AP_MSG + core * TO_STRIDE + 8, msg2);
+	memw();
+	wr(TO_AP_SET + core * TO_STRIDE, 1);
+	memw();
+}
+
+/*
+ * HPDMA, the NPU's copy engine (registers from MediaTek's npu hpdma.h; behaviour measured on an R4): cluster
+ * instance, channel = core. CTRL: 16-byte beats, 4-beat bursts (longer ones set AWMODE_ERR on packet SRAM writes),
+ * 7 outstanding (reset value 0 means one DRAM round trip per beat: 15 us for a frame instead of 1). A job is done
+ * when START bit 15 (taken) and bit 0 (busy) are both clear; bit 15 alone clears long before the data lands.
+ */
+#define HP_CLUST	0x09606000u
+#define HP_SRC		0x00u
+#define HP_DST		0x04u
+#define HP_NUM		0x08u
+#define HP_CTRL		0x0cu
+#define HP_CLRIRQ	0x10u
+#define HP_START	0x14u
+#define HP_GO		(1u << 15)
+#define HP_BUSY		(1u << 0)
+#define HP_CTRL_VAL	0x0e000403u
+#define HP_WAIT		(100u * MHZ)	/* 100 us; a 96-byte job takes about 0.3 us */
+
+#ifndef MGMT
+/* copy len bytes (a multiple of 16, 16-byte aligned) and wait for it; 0 done, 1 not done in time (counted) */
+static u32 hp_copy(u32 src, u32 dst, u32 len)
+{
+	u32 ch = POOL->hp, t0;
+
+	memw();			/* the core's own writes to src land first */
+	wr(ch + HP_SRC, src);
+	wr(ch + HP_DST, dst);
+	wr(ch + HP_NUM, len / 16);
+	wr(ch + HP_START, HP_GO);
+	memw();
+	t0 = ccount();
+	while (rd(ch + HP_START) & (HP_GO | HP_BUSY))
+		if (ccount() - t0 > HP_WAIT) {
+			POOL->hp_err++;
+			return 1;
+		}
+	wr(ch + HP_CLRIRQ, 1);
+	return 0;
+}
+#endif
+
+/* each core at start: the pool as configured, the chunks checked again; HPDMA set up in DRAM mode */
+static void pool_load(u32 core)
+{
+	struct pool *p = POOL;
+	u32 a = CFG->chunk[0], b = CFG->chunk[1];
+
+	p->dram = chunk_ok(a) && chunk_ok(b) && a != b;
+	p->ch[0] = p->dram ? a : 0;
+	p->ch[1] = p->dram ? b : 0;
+	p->nbuf = p->dram ? DNBUF : NBUF;
+	p->own0 = p->nbuf / 2;
+	p->hp = HP_CLUST + 0x100u * (core & 3);
+	p->hp_err = 0;
+	if (p->dram && core < 4) {
+		wr(p->hp + HP_CTRL, HP_CTRL_VAL);
+		memw();
+	}
+}
+
+static inline void setb(u32 reg, u32 m) { wr(reg, rd(reg) | m); }
+static inline void clrb(u32 reg, u32 m) { wr(reg, rd(reg) & ~m); }
+
+static inline void post_rx(u32 d, u32 buf)
+{
+	wr(d, buf);
+	wr(d + 8, 0);
+	wr(d + 12, 0);
+	wr(d + 16, 0);
+	wr(d + 20, 0);
+	wr(d + 24, 0);
+	wr(d + 28, 0);
+	memw();
+	wr(d + 4, D_LEN(BUFSZ));
+}
+
+/* --- statistics words (STATS(core), copied to the management core's DTCM by command 0x22) ---------------------- */
+/* RX core */
+#define S_RX_FRAMES	0
+#define S_RX_BYTES	1
+#define S_RX_UP		2
+#define S_RX_DOWN	3
+#define S_RX_BIG	4	/* more than one descriptor or longer than a buffer: dropped */
+#define S_RX_QFULL	5	/* scheduler input full: dropped */
+#define S_RX_NOFREE	6	/* no free buffer: dropped */
+#define S_RX_NONIP	7
+#define S_RX_LOOPS	8
+#define S_RX_PACK	9
+#define S_RX_W4UP	10	/* RX words 4-7 of the last upload frame and word 4 of the last download frame */
+#define S_RX_W4DN	11
+#define S_RX_W7UP	12
+#define S_RX_W5UP	13
+#define S_RX_W6UP	14
+#define S_RX_GIVEN	15	/* buffers handed to the other RX core */
+/* scheduler: struct aqm_stats (12 words), then */
+#define S_SC_PACEWAIT	12
+#define S_SC_TXQFULL	13
+#define S_SC_BYPASS	14	/* LAN-to-LAN frames sent on without AQM */
+#define S_SC_RATE	15	/* the rate in use, kbit/s */
+#define S_SC_MARKOVER	16	/* CE marks above three quarters of the cap (aqm_stats.mark_over) */
+#define S_SC_HPERR	17	/* DRAM mode: write-backs of a marked head not done in time (frame sent unmarked) */
+/* management */
+#define S_TX_SENT	0
+#define S_TX_DONE	1
+#define S_TX_RINGFULL	2
+#define S_TX_LOOPS	3
+#define S_TX_DTX	4
+#define S_TX_GLO	5
+#define S_TX_INTSTA	6
+#define S_TX_OQ		7
+
+#ifndef MGMT
+/* ============================================ offload cores ===================================================== */
+
+static void wait_go(u32 core, u32 *wl)
+{
+	while (!rd(C_GO))
+		wdt_kick(core, wl);
+	wr(C_READY(core), 1);
+	memw();
+}
+
+/* RX core c: rings 2c and 2c+1. Its free list (u16, up to 4096 ids) sits in its DTCM where a scheduler keeps its
+ * queue state */
+/*
+ * DRAM mode: the frame's head into HDR(id). Check (IPv4 without VLAN tag): the IP total length must fit the frame
+ * length from the descriptor; a copy that does not fit is made once more. Counted, never dropped for it. It guards
+ * against a copy that runs ahead of the frame's data in DRAM (the TDMA's DDONE in L2 before its data in DRAM), which
+ * the write-back of a mark would turn into a broken frame; it has not found one in about 10 M frames. 0: copied.
+ */
+static inline u32 head_fits(u32 h, u32 len)
+{
+	u32 w3 = rd(h + 12), w4 = rd(h + 16), tot;
+
+	if ((w3 & 0xffff) != 0x0008)		/* EtherType bytes 12-13 not 0x0800 */
+		return 1;
+	tot = ((w4 & 0xff) << 8) | ((w4 >> 8) & 0xff);
+	return tot + 14 == len || (len == 60 && tot + 14 < 60);
+}
+
+static u32 head_get(u32 id, u32 len, u32 *stale, u32 *fixed)
+{
+	if (hp_copy(PKT(id), HDR(id), HDRLEN))
+		return 1;
+	if (head_fits(HDR(id), len))
+		return 0;
+	(*stale)++;
+	if (hp_copy(PKT(id), HDR(id), HDRLEN))
+		return 1;
+	if (head_fits(HDR(id), len))
+		(*fixed)++;
+	return 0;
+}
+
+#define FREEL		((u16 *)(DTCM + 0x400))
+typedef char freel_fits[(0x400 + 2 * DNID <= 0x6800) ? 1 : -1];
+
+static void rx_core(u32 c, u32 *wl)
+{
+	struct pool *pl = POOL;
+	u16 *freel = FREEL, rxid[2][RXN];	/* rxid: the id posted in each slot of the two rings */
+	u32 st = STATS(c), nf = 0, next[2] = { 0, 0 }, rt[4] = { 0, 0, 0, 0 }, qh[2] = { 0, 0 };
+	u32 gh = 0, given = 0;	/* buffers handed to the other RX core */
+	u32 base = c ? pl->own0 : 0, end = c ? pl->nbuf : pl->own0, qt[2] = { 0, 0 }, id, k, p, wan = CFG->wan_port;
+	u32 frames = 0, bytes = 0, up = 0, down = 0, big = 0, qfull = 0, nofree = 0, nonip = 0, loops = 0, pack = 0;
+	u32 w4s[2] = { 0, 0 }, w7s[2] = { 0, 0 }, w5u = 0, w6u = 0, w2u = 0, w3u = 0, hperr = 0, stale = 0, stalefix = 0;
+
+	/* the management core posted ids base + k * RXN + i in ring 2c + k (start()) */
+	for (k = 0; k < 2; k++)
+		for (id = 0; id < RXN; id++)
+			rxid[k][id] = base + k * RXN + id;
+	for (id = base + 2 * RXN; id < end; id++)
+		freel[nf++] = id;
+	wr(C_FREE(c), nf);
+	for (k = 0; k <= S_RX_STALEFIX; k++)
+		wr(st + 4 * k, 0);
+	while (rd(C_STOP) < 1) {
+		loops++;
+		wdt_kick(c, wl);
+		/* buffers back from TX (mgmt), from drops (schedulers) and from the other RX core */
+		for (p = 0; p < 4; p++) {
+			u32 h = rd(RET_H(c, p));
+
+			while (rt[p] != h) {
+				u32 r = rd(RETE(c, p, rt[p]));
+
+				if (r < pl->nbuf + NINJ && nf < DNID)
+					freel[nf++] = r;
+				rt[p]++;
+			}
+			wr(RET_T(c, p), rt[p]);
+		}
+		for (k = 0; k < 2; k++) {
+			u32 ring = 2 * c + k, n = 0, last = 0;
+
+			while (n < 16) {
+				u32 d = RXRING(ring) + next[k] * 32, w1 = rd(d + 4), w2, w3, buf, len, dest, dir, e, byp;
+				struct frame f;
+				struct meta m;
+
+				if (!(w1 & D_DDONE))
+					break;
+				buf = rd(d);
+				len = D_GETLEN(w1);
+				w2 = rd(d + 8);
+				w3 = rd(d + 12);
+				id = rxid[k][next[k]];
+				dest = (w2 >> 8) & 0xf;
+				/*
+				 * direction: to the WAN port = upload; from it (RX w4 19:16 = ingress PSE port,
+				 * measured: 2 for WAN downloads, 15 for LAN uploads on an R4 Pro) = download;
+				 * anything else (LAN to LAN) goes through unpaced, without AQM (download core)
+				 */
+				dir = dest == wan ? 0 : 1;
+				byp = dest != wan && ((rd(d + 16) >> 16) & 0xf) != wan;
+				if (!(w1 & D_LS0) || len > BUFSZ || len < 60) {
+					big++;
+					post_rx(d, buf);		/* the same buffer again: frame dropped */
+				} else if (qh[dir] - qt[dir] >= QN - 1 && (qt[dir] = rd(RXQ_T(c, dir)),
+						qh[dir] - qt[dir] >= QN - 1)) {
+					qfull++;
+					post_rx(d, buf);
+				} else if (!nf) {
+					nofree++;
+					post_rx(d, buf);
+				} else if (pl->dram && head_get(id, len, &stale, &stalefix)) {
+					hperr++;		/* the head did not arrive: frame dropped */
+					post_rx(d, buf);
+				} else {
+					f.base = HDR(id);
+					f.len = len;
+					f.have = 0;
+					{
+						/*
+						 * the device the kernel stamped into the entry (tops_entry, 2-63), in RX w2 5:0:
+						 * proven by recomputing the kernel's hash for 4 addresses seen there
+						 */
+						u32 te = w2 & 0x3f;
+
+						classify(&f, dir == 0, te >= 2 ? te : 0, w3 >> 16, &m);
+					}
+					if (!m.ip)
+						nonip++;
+					if (m.flags & PF_PACK)
+						pack++;
+					if (INFO_PORT(dest)) {
+						u32 w4 = rd(d + 16), w5 = rd(d + 20), w6 = rd(d + 24), w7 = rd(d + 28);
+
+						wr(RXINFO(id), w2);
+						wr(RXINFO(id) + 4, w4);
+						wr(RXINFO(id) + 8, w5);
+						wr(RXINFO(id) + 12, w6);
+						wr(RXINFO(id) + 16, w7);
+						wr(st + 4 * S_RX_INFO, w2);
+						wr(st + 4 * (S_RX_INFO + 1), w4);
+						wr(st + 4 * (S_RX_INFO + 2), w5);
+						wr(st + 4 * (S_RX_INFO + 3), w6);
+						wr(st + 4 * (S_RX_INFO + 4), w7);
+					}
+					e = RXQ(c, dir) + (qh[dir] % QN) * 16;
+					wr(e, id | (len << 16));
+					wr(e + 4, m.flow | ((u32)m.host << 8) | ((u32)m.sig << 16));
+					wr(e + 8, m.flags | ((u32)m.l3 << 8) | (dest << 16) | (((w3 >> 8) & 0xf) << 20) |
+						  (byp ? 1u << 24 : 0));
+					wr(e + 12, m.ack);
+					qh[dir]++;
+					if (dir)
+						down++;
+					else
+						up++;
+					w4s[dir] = rd(d + 16);
+					w7s[dir] = rd(d + 28);
+					if (!dir) {
+						w5u = rd(d + 20);
+						w6u = rd(d + 24);
+						w2u = w2;
+						w3u = w3;
+					}
+					frames++;
+					bytes += len;
+					id = freel[--nf];
+					rxid[k][next[k]] = id;
+					post_rx(d, PKT(id));
+				}
+				last = next[k];
+				next[k] = (next[k] + 1) % RXN;
+				n++;
+			}
+			if (n) {
+				memw();
+				wr(RX_CRX(ring), last);
+			}
+		}
+		/*
+		 * one pool: when the other RX core runs short (its rings get the traffic), hand over everything above
+		 * 32 spares (at most 128 at a time). Measured: keeping half left the busy core without buffers
+		 * (RX "nofree" drops) before the schedulers' cap was reached
+		 */
+		{
+			u32 of = rd(C_FREE(c ^ 1)), n2;
+
+			if (of < 32 && nf > 64) {
+				n2 = nf - 32;
+				if (n2 > 128)
+					n2 = 128;
+				while (n2--) {
+					wr(RETE(c ^ 1, 3, gh), freel[--nf]);
+					gh++;
+					given++;
+				}
+				memw();
+				wr(RET_H(c ^ 1, 3), gh);
+			}
+		}
+		memw();
+		wr(RXQ_H(c, 0), qh[0]);
+		wr(RXQ_H(c, 1), qh[1]);
+		wr(C_FREE(c), nf);
+		if (!(loops & 1023)) {
+			wr(st + 4 * S_RX_FRAMES, frames);
+			wr(st + 4 * S_RX_BYTES, bytes);
+			wr(st + 4 * S_RX_UP, up);
+			wr(st + 4 * S_RX_DOWN, down);
+			wr(st + 4 * S_RX_BIG, big);
+			wr(st + 4 * S_RX_QFULL, qfull);
+			wr(st + 4 * S_RX_NOFREE, nofree);
+			wr(st + 4 * S_RX_NONIP, nonip);
+			wr(st + 4 * S_RX_LOOPS, loops);
+			wr(st + 4 * S_RX_PACK, pack);
+			wr(st + 4 * S_RX_W4UP, w4s[0]);
+			wr(st + 4 * S_RX_W4DN, w4s[1]);
+			wr(st + 4 * S_RX_W7UP, w7s[0]);
+			wr(st + 4 * S_RX_W5UP, w5u);
+			wr(st + 4 * S_RX_GIVEN, given);
+			wr(st + 4 * S_RX_W6UP, w6u);
+			wr(st + 4 * S_RX_W2UP, w2u);
+			wr(st + 4 * S_RX_W3UP, w3u);
+			wr(st + 4 * S_RX_HPERR, hperr);
+			wr(st + 4 * S_RX_STALE, stale);
+			wr(st + 4 * S_RX_STALEFIX, stalefix);
+		}
+	}
+	wr(st + 4 * S_RX_FRAMES, frames);
+	wr(st + 4 * S_RX_BYTES, bytes);
+	wr(st + 4 * S_RX_UP, up);
+	wr(st + 4 * S_RX_DOWN, down);
+	wr(st + 4 * S_RX_BIG, big);
+	wr(st + 4 * S_RX_QFULL, qfull);
+	wr(st + 4 * S_RX_NOFREE, nofree);
+	wr(st + 4 * S_RX_NONIP, nonip);
+	wr(st + 4 * S_RX_LOOPS, loops);
+	wr(st + 4 * S_RX_PACK, pack);
+	wr(st + 4 * S_RX_W4UP, w4s[0]);
+	wr(st + 4 * S_RX_W4DN, w4s[1]);
+	wr(st + 4 * S_RX_W7UP, w7s[0]);
+	wr(st + 4 * S_RX_W5UP, w5u);
+	wr(st + 4 * S_RX_GIVEN, given);
+	wr(st + 4 * S_RX_W6UP, w6u);
+	wr(st + 4 * S_RX_W2UP, w2u);
+	wr(st + 4 * S_RX_W3UP, w3u);
+	wr(st + 4 * S_RX_HPERR, hperr);
+	wr(st + 4 * S_RX_STALE, stale);
+	wr(st + 4 * S_RX_STALEFIX, stalefix);
+	/*
+	 * Stopped: report it, then keep the rings moving until the management core has turned the TDMA off (C_GO 0),
+	 * so that a frame that still arrives is dropped and its buffer posted again. A frame that came after the stop
+	 * would otherwise find no free descriptor and keep the TDMA RX busy for good, through module reloads too (seen
+	 * on an R4 in a closed loop, where the schedulers' flush sends the test frames to port 10 again; only a reboot
+	 * cleared it).
+	 */
+	wr(C_READY(c), 2);
+	memw();
+	frames = 0;
+	while (rd(C_GO)) {
+		wdt_kick(c, wl);
+		for (k = 0; k < 2; k++) {
+			u32 ring = 2 * c + k, n = 0, last = 0;
+
+			for (;;) {
+				u32 d = RXRING(ring) + next[k] * 32;
+
+				if (!(rd(d + 4) & D_DDONE))
+					break;
+				post_rx(d, rd(d));
+				last = next[k];
+				next[k] = (next[k] + 1) % RXN;
+				n++;
+			}
+			if (n) {
+				memw();
+				wr(RX_CRX(ring), last);
+				frames += n;
+			}
+		}
+	}
+	wr(st + 4 * S_RX_LATE, frames);
+}
+
+/* scheduler drops: the buffer goes back to its RX core */
+struct sctx {
+	u32 p;			/* producer index in RETQ: 1 up, 2 down */
+	u32 rh[2];
+};
+
+static void on_drop(void *ctx, u32 id, u32 reason)
+{
+	struct sctx *s = ctx;
+	u32 o = ret_to();
+
+	(void)reason;
+	wr(RETE(o, s->p, s->rh[o]), id);
+	s->rh[o]++;
+	memw();
+	wr(RET_H(o, s->p), s->rh[o]);
+}
+
+/* scheduler core: d = 0 upload, 1 download */
+static void sched_core(u32 core, u32 d, u32 *wl)
+{
+	struct aqm *q = QSTATE;
+	struct aqm_cfg *ac = ACFG;
+	struct sctx sc;
+	u32 st = STATS(core), rt[2] = { 0, 0 }, th = 0, tt = 0, c, k, loops = 0, pacewait = 0, txqfull = 0, byp = 0;
+	u32 hperr = 0;
+	u32 rate = d ? CFG->rate_down : CFG->rate_up, oh = CFG->overhead, epoch = rd(C_EPOCH);
+	struct pacer pc;
+
+	{
+		/*
+		 * the queue holds at most the pool (cap frames), which with pacing is cap * 1538 * 8 bits / rate of
+		 * time. CoDel's target and the L4S step are kept at a quarter of that, because otherwise the buffer limit
+		 * drops first and CoDel never acts (measured on an R4 Pro: 6.7 % overflow drops, 0 CoDel drops)
+		 */
+		u32 tgt = CFG->target_us, l4s = CFG->l4s_us, mbps = rate / 1000;
+
+		if (mbps) {
+			u32 buf_us = (CFG->cap * 12304u) / mbps;
+
+			if (tgt > buf_us / 4)
+				tgt = buf_us / 4;
+			if (l4s > buf_us / 4)
+				l4s = buf_us / 4;
+		}
+		ac->target = tgt * MHZ;
+		ac->l4s_step = l4s * MHZ;
+	}
+	ac->interval = CFG->interval_us * MHZ;
+	ac->feat = CFG->feat;
+	ac->cap = CFG->cap;
+	ac->mtu = 1514;
+	ac->quantum = 1514;
+	aqm_cfg_law(ac);
+	sc.p = 1 + d;
+	sc.rh[0] = sc.rh[1] = 0;
+	aqm_init(q, ac, CFG->feat & (d ? F_ACKF_DOWN : F_ACKF_UP), on_drop, &sc);
+	if (POOL->dram)		/* 4096 records do not fit in the DTCM: in the packet SRAM, shared by both schedulers */
+		aqm_pool(q, (void *)DREC, 4, DNID);
+	for (k = 0; k <= S_SC_HPERR; k++)
+		wr(st + 4 * k, 0);
+	pacer_init(&pc, rate, ccount());
+	wr(C_BACKLOG(d), 0);
+	while (rd(C_STOP) < 2) {
+		u32 now = ccount(), sent = 0, ob = rd(C_BACKLOG(d ^ 1));
+
+		loops++;
+		wdt_kick(core, wl);
+		/* one pool for both directions: this one may use what the other does not hold (at least 64) */
+		ac->cap = CFG->cap > ob + 64 ? CFG->cap - ob : 64;
+		/* frames from both RX cores */
+		for (c = 0; c < 2; c++) {
+			u32 h = rd(RXQ_H(c, d));
+
+			while (rt[c] != h) {
+				u32 e = RXQ(c, d) + (rt[c] % QN) * 16, w0 = rd(e), w1 = rd(e + 4), w2 = rd(e + 8), id;
+				u32 dest = (w2 >> 16) & 0xf, qid = CFG->qid[dest], l3 = (w2 >> 8) & 0xff;
+				struct aqm_pkt *p;
+
+				id = w0 & 0xffff;
+				if (id >= q->npkt) {	/* not one of ours: never touch a record for it */
+					rt[c]++;
+					continue;
+				}
+				if (w2 & (1u << 24)) {
+					/* LAN to LAN: straight to TX, no queue management, no pacing */
+					if (th - tt >= QN - 1)
+						tt = rd(TXQ_T(d));
+					if (th - tt >= QN - 1) {
+						on_drop(&sc, id, DR_OVER);
+					} else {
+						u32 e2 = TXQ(d) + (th % QN) * 8;
+
+						wr(e2, id | ((w0 >> 16) << 16));
+						wr(e2 + 4, dest | ((qid == 0xff ? (w2 >> 20) & 0xf : qid & 0xf) << 4));
+						th++;
+						memw();
+						wr(TXQ_H(d), th);
+					}
+					byp++;
+					rt[c]++;
+					continue;
+				}
+				p = QP(q, id);
+				p->len = w0 >> 16;
+				p->flags = (w2 & (PF_ECN | PF_V6 | PF_PACK)) | (l3 >= 14 && l3 <= 26 ?
+					   ((l3 - 14) / 4) << 6 : 0);
+				p->ack = rd(e + 12);
+				p->sig = w1 >> 16;
+				p->tx = dest | ((qid == 0xff ? (w2 >> 20) & 0xf : qid & 0xf) << 4);
+				if (!l3)
+					p->flags &= ~(PF_ECN | PF_PACK);
+				aqm_enqueue(q, id, w1 & 0xff, (w1 >> 8) & 0xff, now);
+				rt[c]++;
+			}
+			wr(RXQ_T(c, d), rt[c]);
+		}
+		pacer_tick(&pc, now);
+		while (q->st.backlog && pacer_may_send(&pc)) {
+			u32 id, e;
+
+			if (th - tt >= QN - 1) {
+				tt = rd(TXQ_T(d));
+				if (th - tt >= QN - 1) {
+					txqfull++;
+					break;
+				}
+			}
+			id = aqm_dequeue(q, now);
+			if (id == AQM_NONE)
+				break;
+			if (QP(q, id)->flags & PF_MARK) {
+				/* on the head copy in DRAM mode, which then goes back over the frame's head */
+				set_ce(HDR(id), 14 + 4 * (QP(q, id)->flags >> 6), QP(q, id)->flags & PF_V6);
+				if (POOL->dram && hp_copy(HDR(id), PKT(id), WBLEN))
+					hperr++;
+			}
+			e = TXQ(d) + (th % QN) * 8;
+			wr(e, id | ((u32)QP(q, id)->len << 16));
+			wr(e + 4, QP(q, id)->tx);
+			th++;
+			sent++;
+			pacer_sent(&pc, QP(q, id)->len + oh);
+		}
+		if (q->st.backlog && !pacer_may_send(&pc))
+			pacewait++;
+		if (sent) {
+			memw();
+			wr(TXQ_H(d), th);
+		}
+		wr(C_BACKLOG(d), q->st.backlog);
+		if (!(loops & 1023)) {
+			u32 *s = (u32 *)&q->st, ep = rd(C_EPOCH);
+
+			for (k = 0; k < 12; k++)
+				wr(st + 4 * k, s[k]);
+			wr(st + 4 * S_SC_PACEWAIT, pacewait);
+			wr(st + 4 * S_SC_TXQFULL, txqfull);
+			wr(st + 4 * S_SC_BYPASS, byp);
+			wr(st + 4 * S_SC_RATE, rate);
+			wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
+			wr(st + 4 * S_SC_HPERR, hperr);
+			if (ep != epoch) {
+				epoch = ep;
+				q->st.sojourn_max = 0;
+				q->st.sojourn_sum = 0;
+			}
+		}
+	}
+	/* stop: everything still queued goes out unpaced, then the management core sends it */
+	for (;;) {
+		u32 id, e;
+
+		wdt_kick(core, wl);
+		if (th - tt >= QN - 1) {
+			tt = rd(TXQ_T(d));
+			if (th - tt >= QN - 1)
+				continue;
+		}
+		id = aqm_flush_one(q);
+		if (id == AQM_NONE)
+			break;
+		e = TXQ(d) + (th % QN) * 8;
+		wr(e, id | ((u32)QP(q, id)->len << 16));
+		wr(e + 4, QP(q, id)->tx);
+		th++;
+		memw();
+		wr(TXQ_H(d), th);
+	}
+	{
+		u32 *s = (u32 *)&q->st;
+
+		for (k = 0; k < 12; k++)
+			wr(st + 4 * k, s[k]);
+		wr(st + 4 * S_SC_PACEWAIT, pacewait);
+		wr(st + 4 * S_SC_TXQFULL, txqfull);
+		wr(st + 4 * S_SC_BYPASS, byp);
+		wr(st + 4 * S_SC_RATE, rate);
+		wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
+		wr(st + 4 * S_SC_HPERR, hperr);
+	}
+}
+
+void tops_main(void)
+{
+	u32 core = prid() & 3, wl = ccount();
+
+	wr(WDT_RESTART(core), WDT_KEY);
+	OUTW[0] = 0x4d514154;	/* "TAQM" */
+	OUTW[1] = prid();
+	OUTW[2] = sizeof(struct aqm);
+	to_host(core, 1, prid());	/* INIT_DONE */
+	for (;;) {
+		wait_go(core, &wl);
+		pool_load(core);
+		if (core < 2)
+			rx_core(core, &wl);
+		else
+			sched_core(core, core - 2, &wl);
+		wr(C_READY(core), 2);
+		memw();
+		while (rd(C_GO))
+			wdt_kick(core, &wl);
+	}
+}
+
+#else
+/* ============================================ management core =================================================== */
+
+static u32 wait_clear(u32 reg, u32 mask, u32 max_us)
+{
+	u32 t0 = ccount();
+
+	while (rd(reg) & mask)
+		if (ccount() - t0 > max_us * MHZ)
+			return 1;
+	return 0;
+}
+
+static u32 tdma_stop(void)
+{
+	u32 err = 0;
+
+	clrb(PREF_TX, PREF_EN);
+	clrb(PREF_RX, PREF_EN);
+	memw();
+	err |= wait_clear(PREF_TX, PREF_BUSY, 10000);
+	err |= wait_clear(PREF_RX, PREF_BUSY, 10000) << 1;
+	err |= wait_clear(GLO_CFG, GLO_RX_BUSY, 10000) << 2;
+	clrb(GLO_CFG, GLO_RX_EN);
+	memw();
+	err |= wait_clear(GLO_CFG, GLO_TX_BUSY, 10000) << 3;
+	clrb(GLO_CFG, GLO_TX_EN);
+	clrb(WRBK_TX, WRBK_EN);
+	clrb(WRBK_RX, WRBK_EN);
+	memw();
+	err |= wait_clear(WRBK_TX, WRBK_BUSY, 10000) << 4;
+	err |= wait_clear(WRBK_RX, WRBK_BUSY, 10000) << 5;
+	clrb(GLO_CFG, 1u << 24);	/* LB_MODE */
+	memw();
+	return err;
+}
+
+static void tdma_reset(void)
+{
+	u32 x;
+
+	setb(PREF_TX_FIFO, 1);
+	setb(PREF_RX_FIFO0, 1 | (1u << 16));
+	setb(PREF_RX_FIFO1, 1 | (1u << 16));
+	memw();
+	clrb(PREF_TX_FIFO, 1);
+	clrb(PREF_RX_FIFO0, 1 | (1u << 16));
+	clrb(PREF_RX_FIFO1, 1 | (1u << 16));
+	setb(TX_XDMA_FIFO, XDMA_TX_CLR);
+	setb(RX_XDMA_FIFO, XDMA_RX_CLR);
+	memw();
+	clrb(TX_XDMA_FIFO, XDMA_TX_CLR);
+	clrb(RX_XDMA_FIFO, XDMA_RX_CLR);
+	setb(WRBK_TX_FIFO, 1);
+	for (x = 0; x < NRX; x++)
+		setb(WRBK_RX_FIFO(x), 1);
+	memw();
+	clrb(WRBK_TX_FIFO, 1);
+	for (x = 0; x < NRX; x++)
+		clrb(WRBK_RX_FIFO(x), 1);
+	setb(RST_IDX, 1u | (0xfu << 16));
+	memw();
+	setb(PREF_SIDX, SIDX_CLR);
+	memw();
+	clrb(PREF_SIDX, SIDX_CLR);
+	setb(WRBK_SIDX, SIDX_CLR);
+	memw();
+	clrb(WRBK_SIDX, SIDX_CLR);
+	memw();
+}
+
+/* management state in its DTCM, after the 128 result words */
+struct mstate {
+	u32 running;
+	u32 ctx, done;
+	u32 tt[2];		/* TXQ tails */
+	u32 rh[2];		/* RETQ heads (producer 0 = TX) per owner */
+	u32 sent, reclaimed, ringfull, loops;
+	u32 injected;
+	u32 last_dtx, stall_t0, hb_t0;
+	u32 recov, lost, failed;
+	u32 hb_stopped;		/* test (command 0x25): the heartbeat stops, the host supervisor must restart us */
+	u32 wdt_last;		/* last watchdog reload */
+	u32 txid[TXN];
+};
+/* read by the host (debugfs mem 0x300000 words 126/127): heartbeat about every millisecond, TX recoveries */
+#define HB_WORD		126
+#define RECOV_WORD	127
+#define MS	((struct mstate *)(DTCM + 0x200))
+
+static void defaults(void)
+{
+	u32 k;
+
+	CFG->wan_port = 15;
+	CFG->rate_up = 0;
+	CFG->rate_down = 0;
+	CFG->target_us = 5000;
+	CFG->interval_us = 100000;
+	CFG->l4s_us = 1000;
+	CFG->feat = F_ECN | F_L4S | F_ACKF_UP | F_ACKF_DOWN | F_HOSTS;
+	CFG->cap = 400;
+	CFG->cap_req = 0;
+	CFG->chunk[0] = CFG->chunk[1] = 0;
+	CFG->overhead = 24;
+	for (k = 0; k < 16; k++)
+		CFG->qid[k] = 0xff;
+	CFG->info_ports = (1u << 1) | (1u << 8) | (1u << 9) | (1u << 13);
+	CFG->w4_copy = 0;
+}
+
+static u32 all_ready(u32 want)
+{
+	u32 c, t0 = ccount();
+
+	for (;;) {
+		u32 ok = 1;
+
+		for (c = 0; c < 4; c++)
+			if (rd(C_READY(c)) != want)
+				ok = 0;
+		if (ok)
+			return 0;
+		if (ccount() - t0 > 100000u * MHZ)
+			return 1;
+	}
+}
+
+static u32 start(void)
+{
+	struct mstate *m = MS;
+	u32 n, i, k, err;
+
+	if (m->running)
+		return 0x10;
+	pool_load(4);
+	/*
+	 * frames both directions may queue. The cap has to leave room for the buffers held in the RX rings, in the TX
+	 * ring and as spares of the idle RX core. The SRAM pool (682 buffers) has a default of 400 and a maximum of 460,
+	 * because with 480 the busy RX core ran out first. The DRAM pool (4064 buffers) has 3072 and 3600.
+	 */
+	{
+		u32 dflt = POOL->dram ? 3072 : 400, max = POOL->dram ? 3600 : 460;
+
+		CFG->cap = CFG->cap_req ? (CFG->cap_req > max ? max : CFG->cap_req) : dflt;
+	}
+	wr(C_GO, 0);
+	wr(C_STOP, 0);
+	for (k = 0; k < NIDX; k++)
+		wr(IDX(k), 0);
+	for (k = 0; k < 4; k++)
+		wr(C_READY(k), 0);
+	err = tdma_stop();
+	if (err & (1u << 3)) {
+		/*
+		 * TX busy that does not clear (a TX fault left behind, e.g. before a restart by the host): the
+		 * TDMA-only TX reset (measured to clear it), then stop again
+		 */
+		clrb(PREF_TX, PREF_EN);
+		clrb(GLO_CFG, GLO_TX_EN);
+		memw();
+		setb(TX_XDMA_FIFO, XDMA_TX_CLR);
+		setb(PREF_TX_FIFO, 1);
+		setb(WRBK_TX_FIFO, 1);
+		memw();
+		clrb(TX_XDMA_FIFO, XDMA_TX_CLR);
+		clrb(PREF_TX_FIFO, 1);
+		clrb(WRBK_TX_FIFO, 1);
+		wr(INT_STA, 1u << 29);
+		memw();
+		err = tdma_stop();
+	}
+	if (err)
+		return 0x100 | err;	/* the TDMA did not get idle: do not touch it */
+	/* RX rings: ring 0/1 with buffers 0-63 (core 0), ring 2/3 with 341-404 (core 1) */
+	for (n = 0; n < NRX; n++) {
+		u32 base = (n < 2 ? 0 : POOL->own0) + (n & 1) * RXN;
+
+		for (i = 0; i < RXN; i++)
+			post_rx(RXRING(n) + i * 32, PKT(base + i));
+	}
+	for (i = 0; i < TXN; i++) {
+		u32 d = TXRING + i * 32;
+
+		for (k = 0; k < 8; k++)
+			wr(d + 4 * k, k == 1 ? D_DDONE : 0);
+		m->txid[i] = 0xffffffffu;
+	}
+	memw();
+	wr(TX_BASE, TXRING);
+	wr(TX_CNT, TXN);
+	wr(TX_CTX, 0);
+	for (n = 0; n < NRX; n++) {
+		wr(RX_BASE(n), RXRING(n));
+		wr(RX_CNT(n), RXN);
+		wr(RX_CRX(n), RXN - 1);
+	}
+	memw();
+	tdma_reset();
+	wr(WRBK_TX, (rd(WRBK_TX) & 0xfff03fffu) | (1u << 14));	/* write-back threshold 1 */
+	wr(WRBK_RX, (rd(WRBK_RX) & 0xfff03fffu) | (1u << 14));
+	wr(INT_STA, 0xffffffffu);
+	setb(PREF_TX, PREF_EN);
+	setb(PREF_RX, PREF_EN);
+	setb(GLO_CFG, GLO_TX_EN | GLO_RX_EN);
+	setb(WRBK_TX, WRBK_EN);
+	setb(WRBK_RX, WRBK_EN);
+	memw();
+	m->ctx = m->done = 0;
+	m->tt[0] = m->tt[1] = 0;
+	m->rh[0] = m->rh[1] = 0;
+	m->sent = m->reclaimed = m->ringfull = m->loops = 0;
+	m->injected = 0;
+	m->recov = m->lost = m->failed = 0;
+	m->last_dtx = 0;
+	m->stall_t0 = ccount();
+	wr(C_GO, 1);
+	memw();
+	if (all_ready(1))
+		return 0x200;
+	m->running = 1;
+	to_host(0, MSG_TOPS_LIVE, 0);
+	return 0;
+}
+
+/* one pass of the TX owner: frames from both schedulers into the ring, finished ones back to their owners */
+static void tx_pass(void)
+{
+	struct mstate *m = MS;
+	u32 d, got = 0, ret = 0;
+
+	m->loops++;
+	for (d = 0; d < 2; d++) {
+		u32 h = rd(TXQ_H(d)), t = m->tt[d], n = 0;
+
+		while (t != h && n < 32) {
+			u32 e = TXQ(d) + (t % QN) * 8, w0, tx, id, td;
+
+			if (((m->ctx + 1) % TXN) == m->done) {
+				m->ringfull++;
+				break;
+			}
+			w0 = rd(e);
+			tx = rd(e + 4);
+			id = w0 & 0xffff;
+			td = TXRING + m->ctx * 32;
+			wr(td, PKT(id));
+			wr(td + 8, 5u << 24);			/* TPORT 5: CDM6 -> QDMA */
+			wr(td + 12, ((tx >> 4) & 0xf) << 8);	/* QID */
+			if (INFO_PORT(tx & 0xf)) {
+				/*
+				 * Wi-Fi and MTK-tagged ports: the frame's PSE info as it came in. RX words 5-7 go back
+				 * in TX words 5-7 (the Wi-Fi info is in w6: 0x20008 for WDMA0 on an R4 Pro), RX w2 7:0
+				 * (tops_entry) in TX w4 15:8 (measured: TX w4 15:8 -> RX w2 7:0), plus the bits of RX
+				 * word 4 in CFG->w4_copy. MTK-tagged GDMs need nothing more: the PPE wrote the tag
+				 * into the frame. Bit 31 of RX words 4 and 7 is the RX write-back's done flag: posted
+				 * in a TX descriptor it makes the TDMA take the descriptor for done (coherence error,
+				 * TX hung; measured on an R4), so never.
+				 */
+				u32 wm = CFG->w4_copy & ~0x800fff00u;
+
+				wr(td + 16, ((tx & 0xf) << 16) | ((rd(RXINFO(id)) & 0xff) << 8) |
+					    (rd(RXINFO(id) + 4) & wm));
+				wr(td + 20, rd(RXINFO(id) + 8));
+				wr(td + 24, rd(RXINFO(id) + 12));
+				wr(td + 28, rd(RXINFO(id) + 16) & 0x7fffffffu);
+			} else {
+				wr(td + 16, (tx & 0xf) << 16);	/* final PSE port */
+				wr(td + 20, 0);
+				wr(td + 24, 0);
+				wr(td + 28, 0);
+			}
+			memw();
+			wr(td + 4, D_LEN(w0 >> 16) | D_LS0);
+			m->txid[m->ctx] = id;
+			m->ctx = (m->ctx + 1) % TXN;
+			t++;
+			n++;
+		}
+		if (n) {
+			m->tt[d] = t;
+			wr(TXQ_T(d), t);
+			got += n;
+		}
+	}
+	if (got) {
+		memw();
+		wr(TX_CTX, m->ctx);
+		m->sent += got;
+	}
+	while (m->done != m->ctx && (rd(TXRING + m->done * 32 + 4) & D_DDONE)) {
+		u32 id = m->txid[m->done], o = ret_to();
+
+		if (id == 0xffffffffu) {	/* a test descriptor (0x24): nothing to return */
+			m->done = (m->done + 1) % TXN;
+			continue;
+		}
+		wr(RETE(o, 0, m->rh[o]), id);
+		m->rh[o]++;
+		m->txid[m->done] = 0xffffffffu;
+		m->done = (m->done + 1) % TXN;
+		m->reclaimed++;
+		ret = 1;
+	}
+	if (ret) {
+		memw();
+		wr(RET_H(0, 0), m->rh[0]);
+		wr(RET_H(1, 0), m->rh[1]);
+	}
+}
+
+/*
+ * TX self-recovery (measured on an R4: a descriptor the DMA fetched with DDONE set leaves TX_BUSY set and
+ * INT_STA bit 29; this TDMA-only sequence clears it, no frame engine reset). The frames in flight are lost: their
+ * buffers go back to their owners. If TX stays busy the program gives up and tells the host to stop steering.
+ */
+static void tx_recover(void)
+{
+	struct mstate *m = MS;
+	u32 i, k, t0;
+
+	OUTW[83] = rd(GLO_CFG);
+	OUTW[84] = rd(INT_STA);
+	OUTW[85] = rd(TX_DTX);
+	clrb(PREF_TX, PREF_EN);
+	clrb(GLO_CFG, GLO_TX_EN);
+	memw();
+	setb(TX_XDMA_FIFO, XDMA_TX_CLR);
+	setb(PREF_TX_FIFO, 1);
+	setb(WRBK_TX_FIFO, 1);
+	memw();
+	clrb(TX_XDMA_FIFO, XDMA_TX_CLR);
+	clrb(PREF_TX_FIFO, 1);
+	clrb(WRBK_TX_FIFO, 1);
+	setb(RST_IDX, 1u);
+	memw();
+	setb(PREF_SIDX, 1u);
+	memw();
+	clrb(PREF_SIDX, 1u);
+	setb(WRBK_SIDX, 1u);
+	memw();
+	clrb(WRBK_SIDX, 1u);
+	wr(INT_STA, 1u << 29);
+	memw();
+	t0 = ccount();
+	while ((rd(GLO_CFG) & GLO_TX_BUSY) && ccount() - t0 < 10000u * MHZ)
+		;
+	if (rd(GLO_CFG) & GLO_TX_BUSY) {
+		m->failed = 1;
+		to_host(0, MSG_TOPS_STOP, 1);	/* steering off: the TDMA TX needs more than this */
+		return;
+	}
+	/* frames in flight are lost: their buffers back to the owners */
+	for (i = m->done; i != m->ctx; i = (i + 1) % TXN) {
+		u32 id = m->txid[i], o = ret_to();
+
+		if (id != 0xffffffffu) {
+			wr(RETE(o, 0, m->rh[o]), id);
+			m->rh[o]++;
+			m->lost++;
+		}
+		m->txid[i] = 0xffffffffu;
+	}
+	for (i = 0; i < TXN; i++) {
+		u32 d = TXRING + i * 32;
+
+		for (k = 0; k < 8; k++)
+			wr(d + 4 * k, k == 1 ? D_DDONE : 0);
+	}
+	memw();
+	wr(RET_H(0, 0), m->rh[0]);
+	wr(RET_H(1, 0), m->rh[1]);
+	m->ctx = m->done = 0;
+	wr(TX_BASE, TXRING);
+	wr(TX_CNT, TXN);
+	wr(TX_CTX, 0);
+	memw();
+	setb(PREF_TX, PREF_EN);
+	setb(GLO_CFG, GLO_TX_EN);
+	setb(WRBK_TX, WRBK_EN);
+	memw();
+	m->recov++;
+	m->last_dtx = 0;
+	m->stall_t0 = ccount();
+	OUTW[RECOV_WORD] = m->recov;
+}
+
+/* TX health: recover at once on the coherence error, and after 100 ms when work is pending without progress, since
+ * QDMA back-pressure can stop TX for a shorter while */
+static void tx_check(void)
+{
+	struct mstate *m = MS;
+	u32 dtx, now = ccount();
+
+	if (m->failed)
+		return;
+	if (rd(INT_STA) & (1u << 29)) {
+		tx_recover();
+		return;
+	}
+	dtx = rd(TX_DTX);
+	if (m->done == m->ctx || dtx != m->last_dtx) {
+		m->last_dtx = dtx;
+		m->stall_t0 = now;
+		return;
+	}
+	if (now - m->stall_t0 > 100000u * MHZ && (rd(GLO_CFG) & GLO_TX_BUSY))
+		tx_recover();
+}
+
+/* test only (0x24): post one descriptor with DDONE still set, which the TDMA TX faults on, to exercise tx_check() */
+static u32 tx_fault(void)
+{
+	struct mstate *m = MS;
+	u32 td;
+
+	if (!m->running || ((m->ctx + 1) % TXN) == m->done)
+		return 0x10;
+	td = TXRING + m->ctx * 32;
+	wr(td, PKT(POOL->nbuf));
+	wr(td + 8, 0);
+	wr(td + 12, 0);
+	wr(td + 16, 7u << 16);		/* DROP */
+	wr(td + 20, 0);
+	wr(td + 24, 0);
+	wr(td + 28, 0);
+	memw();
+	wr(td + 4, D_DDONE | D_LS0 | D_LEN(128));
+	m->txid[m->ctx] = 0xffffffffu;	/* no buffer to return */
+	m->ctx = (m->ctx + 1) % TXN;
+	memw();
+	wr(TX_CTX, m->ctx);
+	return 0;
+}
+
+static u32 stop(void)
+{
+	struct mstate *m = MS;
+	u32 t0, tq, oq, err;
+
+	if (!m->running)
+		return 0x10;
+	to_host(0, MSG_TOPS_STOP, 0);		/* steering off: nothing new is sent to port 10 */
+	/* drain: keep serving until port 10's PSE queue is empty for 10 ms (1 s bound) */
+	t0 = tq = ccount();
+	for (;;) {
+		tx_pass();
+		oq = rd(PSE_OQ_TDMA) & 0xfff;
+		if (oq)
+			tq = ccount();
+		if (ccount() - tq > 10000u * MHZ || ccount() - t0 > 1000000u * MHZ)
+			break;
+	}
+	wr(C_STOP, 1);				/* RX cores stop */
+	memw();
+	t0 = ccount();
+	while ((rd(C_READY(0)) != 2 || rd(C_READY(1)) != 2) && ccount() - t0 < 100000u * MHZ)
+		tx_pass();
+	wr(C_STOP, 2);				/* schedulers flush */
+	memw();
+	t0 = ccount();
+	while ((rd(C_READY(2)) != 2 || rd(C_READY(3)) != 2) && ccount() - t0 < 100000u * MHZ)
+		tx_pass();
+	/* the rest of the TX queues and the ring */
+	t0 = ccount();
+	while ((m->done != m->ctx || rd(TXQ_H(0)) != m->tt[0] || rd(TXQ_H(1)) != m->tt[1]) &&
+	       ccount() - t0 < 100000u * MHZ)
+		tx_pass();
+	err = tdma_stop();
+	wr(C_GO, 0);
+	wr(C_STOP, 3);
+	memw();
+	m->running = 0;
+	return err | (m->done != m->ctx ? 0x1000 : 0);
+}
+
+/*
+ * command 0x23: test frames straight to PSE port 10 (TDMA TX, no TPORT), so they come back on the RX rings as if
+ * steered; with the WAN port set to 10 they count as upload, else as download, and the scheduler sends them to port
+ * 10 again through QDMA: a closed loop whose rate is the pacer's. arg: bits 7:0 frames (1-32), 11:8 hosts (source
+ * 10.0.0.1 + host), 15:12 flows per host (source port 1000 + flow), bit 16 1514-byte frames (else 128), 18:17 ECN
+ * codepoint, bit 19 pure ACKs (66 bytes: TCP header with NOP NOP timestamps, no payload; ack number = frame number). Buffers 650-681, each used once per start.
+ */
+static u32 inject(u32 arg)
+{
+	struct mstate *m = MS;
+	u32 n = arg & 0xff, hosts = (arg >> 8) & 0xf, flows = (arg >> 12) & 0xf, big = arg & (1u << 16);
+	u32 ecn = (arg >> 17) & 3, ack = arg & (1u << 19), i, k;
+
+	if (!m->running)
+		return 0x10;
+	if (!n || n > NINJ - m->injected)
+		return 0x11;
+	if (!hosts)
+		hosts = 1;
+	if (!flows)
+		flows = 1;
+	for (i = 0; i < n; i++) {
+		u32 id = POOL->nbuf + m->injected + i, b = PKT(id), h = i % hosts, fl = (i / hosts) % flows;
+		u32 len = ack ? 66 : (big ? 1514 : 128), tot = len - 14, doff = ack ? 32 : 20, sum, td;
+
+		/* written byte by byte (rare, and easy to check): Ethernet, IPv4, TCP */
+		for (k = 0; k < 64; k += 4)
+			wr(b + k, 0);
+		wb(b, 0, 0x02);
+		wb(b, 5, 0x01);				/* destination 02:00:00:00:00:01 */
+		wb(b, 6, 0x02);
+		wb(b, 7, 0xff);
+		wb(b, 8, 0xff);				/* source 02:ff:ff:00:00:00 */
+		wb(b, 12, 0x08);			/* IPv4 */
+		wb(b, 14, 0x45);
+		wb(b, 15, ecn);
+		wb(b, 16, tot >> 8);
+		wb(b, 17, tot & 0xff);
+		wb(b, 22, 64);				/* TTL */
+		wb(b, 23, 6);				/* TCP */
+		wb(b, 26, 10);
+		wb(b, 29, 1 + h);			/* source 10.0.0.(1 + host) */
+		wb(b, 30, 1);
+		wb(b, 31, 1);
+		wb(b, 32, 1);
+		wb(b, 33, 1);				/* destination 1.1.1.1 */
+		wb(b, 34, (1000 + fl) >> 8);
+		wb(b, 35, (1000 + fl) & 0xff);		/* source port 1000 + flow */
+		wb(b, 36, 0x01);
+		wb(b, 37, 0xbb);			/* destination port 443 */
+		wb(b, 44, (i >> 8) & 0xff);
+		wb(b, 45, i & 0xff);			/* ack number = frame number */
+		wb(b, 46, (doff / 4) << 4);		/* data offset */
+		wb(b, 47, ack ? 0x10 : 0x18);		/* ACK, or PSH|ACK */
+		wb(b, 48, 0xff);
+		wb(b, 49, 0xff);			/* window */
+		if (ack) {
+			/* NOP NOP timestamps (10 bytes): a pure ACK of 66 bytes, no payload */
+			wb(b, 54, 1);
+			wb(b, 55, 1);
+			wb(b, 56, 8);
+			wb(b, 57, 10);
+			wb(b, 61, i & 0xff);
+		} else {
+			for (k = 56; k < len && k < 128; k += 4)
+				wr(b + k, 0x5a5a5a5au);
+		}
+		/* IPv4 header checksum over bytes 14-33 */
+		sum = 0;
+		for (k = 14; k < 34; k += 2)
+			sum += (rb(b, k) << 8) | rb(b, k + 1);
+		while (sum >> 16)
+			sum = (sum & 0xffff) + (sum >> 16);
+		sum = ~sum & 0xffff;
+		wb(b, 24, sum >> 8);
+		wb(b, 25, sum & 0xff);
+		if (((m->ctx + 1) % TXN) == m->done)
+			return 0x12;
+		td = TXRING + m->ctx * 32;
+		wr(td, b);
+		wr(td + 8, 0);
+		wr(td + 12, 0);
+		wr(td + 16, 10u << 16);
+		wr(td + 20, 0);
+		wr(td + 24, 0);
+		wr(td + 28, 0);
+		memw();
+		wr(td + 4, D_LEN(len) | D_LS0);
+		m->txid[m->ctx] = id;
+		m->ctx = (m->ctx + 1) % TXN;
+	}
+	m->injected += n;
+	memw();
+	wr(TX_CTX, m->ctx);
+	return 0;
+}
+
+static void stats(void)
+{
+	struct mstate *m = MS;
+	u32 c, k;
+
+	OUTW[0] = 0x4d514154;
+	OUTW[1] = m->running;
+	OUTW[2] = CFG->wan_port;
+	OUTW[3] = CFG->rate_up;
+	OUTW[4] = CFG->rate_down;
+	OUTW[5] = CFG->feat;
+	OUTW[6] = CFG->cap;
+	OUTW[7] = ccount();
+	for (c = 0; c < 4; c++)
+		for (k = 0; k < 16; k++)
+			OUTW[8 + 16 * c + k] = rd(STATS(c) + 4 * k);
+	OUTW[114] = rd(STATS(2) + 4 * S_SC_MARKOVER);	/* overload marks: upload, download */
+	OUTW[115] = rd(STATS(3) + 4 * S_SC_MARKOVER);
+	/* the pool: 116 frames in DRAM (1) or SRAM (0), 117/118 the DRAM chunks, 119/120 head copies lost (RX cores
+	 * 0/1), 121/122 write-backs lost (upload/download) */
+	OUTW[116] = chunk_ok(CFG->chunk[0]) && chunk_ok(CFG->chunk[1]) && CFG->chunk[0] != CFG->chunk[1];
+	OUTW[117] = CFG->chunk[0];
+	OUTW[118] = CFG->chunk[1];
+	OUTW[119] = rd(STATS(0) + 4 * S_RX_HPERR);
+	OUTW[120] = rd(STATS(1) + 4 * S_RX_HPERR);
+	OUTW[121] = rd(STATS(2) + 4 * S_SC_HPERR);
+	OUTW[122] = rd(STATS(3) + 4 * S_SC_HPERR);
+	OUTW[123] = rd(STATS(0) + 4 * S_RX_LATE);	/* frames after the stop, dropped: RX cores 0/1 */
+	OUTW[124] = rd(STATS(1) + 4 * S_RX_LATE);
+	/* head copies that did not fit their frame (both RX cores), and of those, fixed by a second copy */
+	OUTW[102] = rd(STATS(0) + 4 * S_RX_STALE) + rd(STATS(1) + 4 * S_RX_STALE);
+	OUTW[103] = rd(STATS(0) + 4 * S_RX_STALEFIX) + rd(STATS(1) + 4 * S_RX_STALEFIX);
+	OUTW[72 + S_TX_SENT] = m->sent;
+	OUTW[72 + S_TX_DONE] = m->reclaimed;
+	OUTW[72 + S_TX_RINGFULL] = m->ringfull;
+	OUTW[72 + S_TX_LOOPS] = m->loops;
+	OUTW[72 + S_TX_DTX] = rd(TX_DTX);
+	OUTW[72 + S_TX_GLO] = rd(GLO_CFG);
+	OUTW[72 + S_TX_INTSTA] = rd(INT_STA);
+	OUTW[72 + S_TX_OQ] = rd(PSE_OQ_TDMA);
+	OUTW[80] = m->injected;
+	OUTW[81] = m->recov;
+	OUTW[82] = m->lost;
+	OUTW[86] = m->failed;
+	OUTW[87] = OUTW[HB_WORD];	/* the heartbeat (ms) when these counters were taken */
+	/* the NPU watchdogs: mode and counter of the management core (104/105) and cluster cores 0-3 (106-113) */
+	for (k = 0; k < 5; k++) {
+		u32 b = WDT_RESTART(k == 0 ? 4 : k - 1) - 8;
+
+		OUTW[104 + 2 * k] = rd(b);
+		OUTW[105 + 2 * k] = rd(b + 0x18);
+	}
+	for (c = 0; c < 2; c++)
+		for (k = 0; k < 5; k++)
+			OUTW[88 + 5 * c + k] = rd(STATS(c) + 4 * (S_RX_INFO + k));
+	for (c = 0; c < 2; c++)
+		for (k = 0; k < 2; k++)
+			OUTW[98 + 2 * c + k] = rd(STATS(c) + 4 * (S_RX_W2UP + k));
+	wr(C_EPOCH, rd(C_EPOCH) + 1);
+	memw();
+}
+
+static u32 command(u32 cmd, u32 arg)
+{
+	if (cmd >= 0x10 && cmd <= 0x1c && MS->running)
+		return 0x10;		/* configuration only while stopped */
+	switch (cmd) {
+	case 0x10: CFG->wan_port = arg & 0xf; return 0;
+	case 0x11: CFG->rate_up = arg; return 0;
+	case 0x12: CFG->rate_down = arg; return 0;
+	case 0x13: CFG->target_us = arg; return 0;
+	case 0x14: CFG->interval_us = arg; return 0;
+	case 0x15: CFG->l4s_us = arg; return 0;
+	case 0x16: CFG->feat = arg; return 0;
+	case 0x17: CFG->qid[(arg >> 8) & 0xf] = arg & 0xff; return 0;
+	case 0x18: CFG->cap_req = arg > 3600 ? 3600 : (arg < 64 ? 64 : arg); return 0;
+	case 0x19: CFG->overhead = arg; return 0;
+	case 0x1a: CFG->info_ports = arg & 0xffff; return 0;
+	case 0x1b: CFG->w4_copy = arg; return 0;
+	case 0x1c:
+		/* a DRAM chunk: arg = its address (page aligned) | index (bit 0); address 0 removes it */
+		if ((arg & ~1u) && !chunk_ok(arg & ~1u))
+			return 0x11;
+		CFG->chunk[arg & 1] = arg & ~1u;
+		return 0;
+	case 0x20: return start();
+	case 0x21: return stop();
+	case 0x22: stats(); return 0;
+	case 0x23: return inject(arg);
+	case 0x24: return tx_fault();
+	case 0x25: MS->hb_stopped = 1; return 0;	/* test only: stop the heartbeat */
+	default: return 0xffff;
+	}
+}
+
+void tops_main(void)
+{
+	struct mstate *m = MS;
+
+	OUTW[0] = 0x4d514154;
+	OUTW[1] = prid();
+	m->running = 0;
+	m->hb_stopped = 0;
+	wr(C_GO, 0);
+	wr(C_STOP, 0);
+	wr(C_EPOCH, 0);
+	defaults();
+	memw();
+	to_host(0, 1, prid());		/* INIT_DONE */
+	m->hb_t0 = ccount();
+	m->wdt_last = m->hb_t0;
+	wr(WDT_RESTART(4), WDT_KEY);
+	OUTW[HB_WORD] = 0;
+	OUTW[RECOV_WORD] = 0;
+	for (;;) {
+		if (ccount() - m->hb_t0 > 1000u * MHZ && !m->hb_stopped) {
+			m->hb_t0 = ccount();
+			OUTW[HB_WORD]++;
+		}
+		if (!m->hb_stopped)
+			wdt_kick(4, &m->wdt_last);
+		if (m->running) {
+			tx_pass();
+			tx_check();
+		}
+		if (rd(FROM_AP_SET)) {
+			u32 cmd = rd(FROM_AP_MSG + 4), arg = rd(FROM_AP_MSG + 8), ret;
+
+			wr(FROM_AP_CLR, 0xffffffffu);
+			memw();
+			ret = command(cmd & 0xff, arg);
+			to_host(0, 0x300 + (cmd & 0xff), ret);
+		}
+	}
+}
+#endif

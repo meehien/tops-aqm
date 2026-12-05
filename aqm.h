@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * aqm.h: the queueing engine of tops-aqm (README.md), one instance per direction. Portable C without libc: the same
+ * source runs on a TOPS core and in the x86 unit tests (test/). Time is a free-running 32-bit cycle counter; all
+ * comparisons are wrap-safe.
+ */
+#ifndef AQM_H
+#define AQM_H
+
+typedef unsigned int u32;
+typedef int s32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+#define AQM_NPKT	704	/* packet ids 0..703 (682 buffers used) */
+#define AQM_NFLOW	256
+#define AQM_NHOST	64
+#define AQM_NONE	0xffffu
+#define AQM_CTAB	64	/* control law table: interval / sqrt(count), count 1..63 */
+
+/* aqm_pkt.flags */
+#define PF_ECN		0x03u	/* ECN codepoint of the frame: 0 not-ECT, 1 ECT(1), 2 ECT(0), 3 CE */
+#define PF_V6		0x04u
+#define PF_PACK		0x08u	/* pure ACK that the ACK filter may drop */
+#define PF_MARK		0x10u	/* set by aqm_dequeue(): rewrite the ECN field to CE before sending */
+#define PF_L4S		0x20u	/* ECT(1) or CE: L4S treatment */
+
+/* feature bits (aqm_cfg.feat, host command 0x16) */
+#define F_ECN		1u	/* CoDel marks ECT frames instead of dropping them */
+#define F_L4S		2u	/* ECT(1)/CE frames: step marking, no CoDel */
+#define F_ACKF_UP	4u
+#define F_ACKF_DOWN	8u
+#define F_HOSTS		16u	/* two-level DRR: hosts, then flows (else hosts are ignored) */
+
+/* drop reasons (aqm.drop callback) */
+#define DR_CODEL	0
+#define DR_OVER		1
+#define DR_ACK		2
+
+struct aqm_pkt {
+	u16 next;
+	u16 len;
+	u32 ts;		/* enqueue time */
+	u32 ack;	/* TCP ack number of a pure ACK */
+	u16 sig;	/* flow signature (FOE hash ^ ports), ACK filter only */
+	u8 flags;
+	u8 tx;		/* opaque for the caller (final port, QID) */
+};
+
+struct aqm_flow {
+	u16 head, tail, tail_prev, nextf;
+	u16 qlen;
+	u8 list;	/* 0 none, 1 new, 2 old */
+	u8 dropping;
+	s32 deficit;
+	u32 bytes;
+	u32 first_above;	/* 0 = not above target */
+	u32 drop_next;
+	u16 count, lastcount;
+	u16 host;
+	u16 pad;
+};
+
+struct aqm_host {
+	u16 new_head, new_tail, old_head, old_tail;
+	u16 nexth;
+	u8 active;
+	u8 pad;
+	s32 deficit;
+};
+
+struct aqm_cfg {
+	u32 target;	/* cycles */
+	u32 interval;	/* cycles */
+	u32 l4s_step;	/* cycles */
+	u32 feat;
+	u32 cap;	/* frames */
+	u32 mtu;	/* bytes: CoDel does not drop when the flow holds no more than this */
+	u32 quantum;	/* bytes */
+	u32 law[AQM_CTAB];	/* interval / sqrt(count) in cycles, from aqm_cfg_law() */
+};
+
+struct aqm_stats {
+	u32 enq, deq, deq_bytes;
+	u32 drop_codel, drop_over, drop_ack;
+	u32 mark_codel, mark_l4s;
+	u32 backlog, max_backlog;
+	u32 sojourn_max;	/* cycles, since the last read */
+	u32 sojourn_sum;	/* cycles >> 8, since the last read */
+	u32 mark_over;		/* CE marks above three quarters of the cap (aqm.c overload_mark()) */
+};
+
+typedef char aqm_pkt_is_16_bytes[sizeof(struct aqm_pkt) == 16 ? 1 : -1];
+struct aqm {
+	struct aqm_pkt pkt[AQM_NPKT];	/* the records, unless aqm_pool() put them elsewhere */
+	unsigned char *pbase;		/* record of packet id at pbase + (id << pshift) */
+	u32 pshift, npkt;
+	struct aqm_flow flow[AQM_NFLOW];
+	struct aqm_host host[AQM_NHOST];
+	u16 hhead, htail;
+	u32 nflows;	/* flows holding at least one frame */
+	u32 ackf;	/* ACK filter on for this direction */
+	const struct aqm_cfg *cfg;
+	struct aqm_stats st;
+	void (*drop)(void *ctx, u32 id, u32 reason);
+	void *ctx;
+};
+
+/* the record of packet id */
+#define QP(q, id)	((struct aqm_pkt *)((q)->pbase + ((u32)(id) << (q)->pshift)))
+
+void aqm_cfg_law(struct aqm_cfg *c);
+void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(void *, u32, u32), void *ctx);
+/* the caller fills pkt[id].len, .flags, .ack, .sig, .tx first */
+void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n);
+void aqm_enqueue(struct aqm *q, u32 id, u32 flow, u32 host, u32 now);
+/* next frame to send, or AQM_NONE; PF_MARK set in its flags when it must leave with CE */
+u32 aqm_dequeue(struct aqm *q, u32 now);
+/* everything still queued, without AQM (stop) */
+u32 aqm_flush_one(struct aqm *q);
+
+/*
+ * Pacer: a token bucket in bytes << 16. It fills by rate_kbps * 256 / 25000 per cycle, i.e. rate_kbps * 1000 / 8
+ * bytes per second over 800e6 cycles per second, times 65536. Each cycle adds the integer part rq, and the remainder
+ * rem accumulates in acc until it makes a whole token (per 25000), so the long-run rate is exact. Time is added in
+ * chunks for which no product leaves 32 bits (chunk * rq < 2^30, chunk * rem < 2^31), and only until the bucket is
+ * full (two frames of 1538 bytes on the wire), so a long idle gap costs at most a few hundred chunks.
+ */
+#define PACER_BURST	((s32)(2u * 1538u * 65536u))
+
+struct pacer {
+	u32 rate;	/* kbit/s, 0 = no pacing */
+	u32 rq, rem, acc, chunk;
+	s32 tokens;
+	u32 last;
+};
+
+static inline void pacer_init(struct pacer *p, u32 rate_kbps, u32 now)
+{
+	p->rate = rate_kbps;
+	p->rq = (rate_kbps * 256u) / 25000u;	/* rate_kbps <= 10^7: the product stays below 2^32 */
+	p->rem = (rate_kbps * 256u) % 25000u;
+	p->acc = 0;
+	p->chunk = 85899;			/* 85899 * 24999 < 2^31 */
+	if (p->rq && 0x40000000u / p->rq < p->chunk)
+		p->chunk = 0x40000000u / p->rq;
+	p->tokens = 0;
+	p->last = now;
+}
+
+static inline void pacer_tick(struct pacer *p, u32 now)
+{
+	u32 dt = now - p->last;
+
+	p->last = now;
+	if (!p->rate)
+		return;
+	while (dt && p->tokens < PACER_BURST) {
+		u32 c = dt < p->chunk ? dt : p->chunk;
+
+		p->tokens += (s32)(c * p->rq);
+		p->acc += c * p->rem;
+		if (p->acc >= 25000u) {
+			p->tokens += (s32)(p->acc / 25000u);
+			p->acc %= 25000u;
+		}
+		dt -= c;
+	}
+	if (p->tokens > PACER_BURST)
+		p->tokens = PACER_BURST;
+}
+
+static inline s32 pacer_may_send(const struct pacer *p)
+{
+	return !p->rate || p->tokens > 0;
+}
+
+static inline void pacer_sent(struct pacer *p, u32 wire_bytes)
+{
+	if (p->rate)
+		p->tokens -= (s32)(wire_bytes << 16);
+}
+
+#endif

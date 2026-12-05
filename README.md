@@ -1,0 +1,143 @@
+# tops-aqm
+
+Queue management for the flows that the PPE offloads on the MediaTek MT7988 (Banana Pi BPI-R4 and R4 Pro), which runs
+on the five Xtensa cores of the TOPS NPU. Once the PPE has an entry for a flow its frames never reach the kernel, so
+fq_codel or cake on the host never see them. The kernel steers these entries to TOPS instead (TPORT 5) and tops-aqm
+queues the frames there, before QDMA sends them to their port.
+
+Upload means frames to the WAN port and download all the others. Each direction gets:
+- fq_codel style flow queueing with CoDel per flow (RFC 8289) and ECN marking.
+- L4S (RFC 9331): ECT(1) frames are marked CE above a 1 ms step and CoDel never drops them.
+- Per-device fairness, i.e. a round robin over the LAN hosts before the round robin over their flows.
+- A conservative ACK filter, where a newer pure ACK replaces an older one at the tail of the same flow.
+- Pacing just under the line rate, so the queue builds here and not in QDMA or at the ISP.
+- Longest-queue drop when the buffer is full.
+
+There are no rate limits per device or class, no tunnels and no telemetry beyond counters.
+
+## Requirements
+
+You need an MT7988 board with the mtk-npu driver of
+[meehien/BPI-Router-Linux](https://github.com/meehien/BPI-Router-Linux), where issue #68 powers the cluster and loads
+the images. #74 runs tops-aqm as a service (start at boot, heartbeat, restart after a hang) and steers the offloaded
+flows to it. #78 gives it two DRAM chunks of 4 MiB for the frames, and without it the frames stay in the 1 MiB
+packet SRAM.
+
+The build needs the xtensa-dc233c toolchain of the [Zephyr SDK](https://github.com/zephyrproject-rtos/sdk-ng), GNU
+make and python3. I tested it with SDK 0.17.0 (gcc 12.2), where only the toolchain archive of about 45 MB is needed
+and not the whole SDK. The unit tests need a host gcc. Because the code is built for the call0 ABI it does not use
+register windows. `start.S` sets up the processor state and the stack, as the C code runs on a TOPS core with no
+runtime under it.
+
+## Build
+
+    make CROSS=/path/to/xtensa-dc233c_zephyr-elf/bin/xtensa-dc233c_zephyr-elf- VER=aqm-5
+    make -C test
+
+The first command gives `tops-aqm-offload.img` for cores 0-3 and `tops-aqm-mgmt.img` for the management core, in
+MediaTek's NPU image format as `scripts/npu-fw-pack.py` writes it. The header time comes from SOURCE_DATE_EPOCH when
+it is set, which makes two builds of the same tree give the same images. The second command builds `aqm.c` and
+`parse.h` for the host. It then runs 1708 checks over both buffer layouts, one in the packet SRAM and one in DRAM.
+
+## Install
+
+Copy both images to `/usr/lib/firmware/mediatek` and give mtk-npu its options, for example in
+`/etc/modprobe.d/tops-aqm.conf`:
+
+    options mtk-npu aqm=1 fw_mgmt=mediatek/tops-aqm-mgmt.img fw_offload=mediatek/tops-aqm-offload.img aqm_wan_port=2 aqm_rate_up=950000 aqm_rate_down=950000
+
+`aqm_wan_port` is the PSE port of the WAN GDM (1 for GDM1, 2 for GDM2, 15 for GDM3). The rates are in kbps. They
+should be just under what the line really gives, as otherwise the queue builds upstream and the AQM has nothing to
+manage. `aqm_ports` limits the steering to a mask of PSE ports. `modinfo mtk-npu` lists the rest: CoDel target and
+interval, L4S step, feature bits, cap and `aqm_dram`.
+
+## Design
+
+### Cores
+
+| core | role |
+|---|---|
+| offload 0 | TDMA RX rings 0 and 1: parse, classify, hand the frame to a scheduler |
+| offload 1 | TDMA RX rings 2 and 3, the same |
+| offload 2 | upload scheduler (frames whose final port is the WAN port) |
+| offload 3 | download scheduler (all other steered frames) |
+| mgmt | host commands, TDMA set-up and stop, the only writer of the TX ring, returns sent buffers |
+
+The hand-overs between cores are single-producer single-consumer rings in the cluster L2. Their head and tail words
+run free, so there are no locks. Each core reloads its NPU watchdog every 250 ms from the loop it waits in. A core
+that hangs stops reloading, and mtk-npu then stops the AQM and starts the program again.
+
+### Buffers
+
+The packet SRAM holds 682 buffers of 1536 bytes and both RX cores take from the same pool. A buffer that comes free
+goes to the RX core that has fewer free buffers at that moment. 128 of them are posted in the RX rings and of the rest both
+directions together may queue `cap` frames, by default 400 and at most 460. At 2.2 Gbps 400 frames
+are 2.2 ms, which is less than a BDP. CoDel's target and the L4S step are therefore lowered to a quarter of the
+buffer time at the configured rate. With the 5 ms default the buffer limit dropped first and CoDel never acted: I
+measured 6.7 % overflow drops and no CoDel drops at 1.5 Gbps.
+
+If mtk-npu hands over two DRAM chunks (command 0x1c, `aqm_dram=1`), the pool grows to 4064 buffers of 2 KiB. The
+cap then defaults to 3072 frames, which is 23 ms at 2.1 Gbps, and can go up to 3600. The cores cannot load from
+DRAM, which is why the RX core copies the first 96 bytes of each frame into the packet SRAM with one HPDMA job for the
+parser to read. When a scheduler marks a frame it rewrites the copy, so a 64 byte HPDMA job has to write it
+back over the frame before TX. The per-frame records of the schedulers stay in the packet SRAM. Chunk addresses are
+taken only if they are page aligned and below 4 GiB. Every core checks them again at start, so that no TDMA or HPDMA
+address can point outside the chunks.
+
+Frames larger than 1536 bytes are dropped and counted.
+
+### Per frame
+
+The RX core reads about ten words of the frame. It parses Ethernet with up to two VLAN tags and then IPv4 or IPv6.
+Frames with IPv6 extension headers go through as a non-IP flow. The flow is the PPE's FOE hash folded to 256 buckets.
+The host is the LAN side address, so for downloads it is the destination address. For IPv6 uploads it is the source
+address. IPv4 uploads already carry the WAN address after NAT, which is why for them the host is the device stamp
+that the kernel writes into the PPE entry (BPI-Router-Linux #74).
+
+The schedulers keep all their state in their own DTCM. Hosts are served round robin with a quantum of 1514 bytes,
+and inside a host its flows use fq_codel's new and old lists. Above three quarters of the cap a flow that holds at
+least its share of the queue gets its head marked CE, if it is ECN capable. This is needed because under bursts from
+the LAN the buffer fills and drains every few ms. CoDel's interval of standing queue never passes in that case, and
+before this mark the overflow drop was the only signal. In one 30 s upload with 8 CUBIC flows there were 5143
+overflow drops and no CE mark. Marking rewrites the IP header: TOS and checksum by RFC 1624 for IPv4, the traffic
+class for IPv6.
+
+TX goes to QDMA with TPORT 5, as QDMA then queues the frame by its QID and sends it to the final port in the
+descriptor. Wi-Fi (WDMA) and MTK-tagged GDM
+ports get their PSE info words back from RX (command 0x1a). This is what lets offloaded Wi-Fi flows go through the
+AQM as well.
+
+### Host commands
+
+mtk-npu sends these to the management core. The reply is 0x300 + cmd.
+
+| cmd | argument |
+|---|---|
+| 0x10 | WAN PSE port |
+| 0x11 / 0x12 | upload / download rate in kbps (0 = no pacing) |
+| 0x13 / 0x14 | CoDel target / interval in us (default 5000 / 100000, the target is lowered as above) |
+| 0x15 | L4S step in us (default 1000) |
+| 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness (default 31) |
+| 0x17 | QID for a final port: port << 8 \| QID (0xff = the entry's own) |
+| 0x18 | cap: frames both directions may queue |
+| 0x1a / 0x1b | info ports (default 0x2302) / bits of RX word 4 handed back to them |
+| 0x1c | DRAM chunk: page aligned address below 4 GiB \| index 0 or 1, address 0 removes it |
+| 0x20 | start: TDMA set-up, cores run, then TOPS LIVE to the host |
+| 0x21 | stop: drain port 10, send what is queued, TDMA off |
+| 0x22 | statistics into the management core's DTCM (words 0-127, listed in tops.c) |
+| 0x23 | test: inject frames to port 10 (closed loop) |
+| 0x24 | test: post one faulty TX descriptor |
+| 0x25 | test: stop the heartbeat and the watchdog reload |
+
+## Measured
+
+The first test was on an R4 Pro with a 2.1 Gbps line, where the download was paced at 2.0 Gbps. Moving the frames
+from the packet SRAM to DRAM brought the overflow drops of a download down from 6 % to 0.04 %. For L4S I used macOS
+15 against Apple's networkQuality servers as the client, because both sides negotiate AccECN and L4S, and paced the
+download at 300 Mbps. 14 % of the download frames got CE,
+the average queue delay was 1.3 ms and the loss 2.4 %. With L4S off the loss was 6.0 %. These were single runs, so I
+would not read more than the direction into them.
+
+## License
+
+GPL-2.0-only, see LICENSE.
