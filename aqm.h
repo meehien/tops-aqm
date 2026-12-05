@@ -31,11 +31,14 @@ typedef unsigned char u8;
 #define F_ACKF_UP	4u
 #define F_ACKF_DOWN	8u
 #define F_HOSTS		16u	/* two-level DRR: hosts, then flows (else hosts are ignored) */
+#define F_DROP_UP	32u	/* upload drops where it would mark (the ISP clears ECN); tops.c turns it into the bits below */
+#define F_OVLD_DROP	64u	/* the overload signal drops the flow's head instead of marking it (with F_ECN off) */
 
 /* drop reasons (aqm.drop callback) */
 #define DR_CODEL	0
 #define DR_OVER		1
 #define DR_ACK		2
+#define DR_OVLD		3	/* overload signal as a drop (F_OVLD_DROP), counted in mark_over */
 
 struct aqm_pkt {
 	u16 next;
@@ -58,7 +61,7 @@ struct aqm_flow {
 	u32 drop_next;
 	u16 count, lastcount;
 	u16 host;
-	u16 pad;
+	u16 ovl;	/* F_OVLD_DROP: no new overload drop as long as this frame (behind the last dropped head) is the head */
 };
 
 struct aqm_host {
@@ -87,7 +90,7 @@ struct aqm_stats {
 	u32 backlog, max_backlog;
 	u32 sojourn_max;	/* cycles, since the last read */
 	u32 sojourn_sum;	/* cycles >> 8, since the last read */
-	u32 mark_over;		/* CE marks above three quarters of the cap (aqm.c overload_mark()) */
+	u32 mark_over;		/* overload signals above three quarters of the cap: CE marks, or drops (F_OVLD_DROP) */
 };
 
 typedef char aqm_pkt_is_16_bytes[sizeof(struct aqm_pkt) == 16 ? 1 : -1];

@@ -66,6 +66,7 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 		f->drop_next = 0;
 		f->count = f->lastcount = 0;
 		f->host = 0;
+		f->ovl = NONE;
 	}
 	for (i = 0; i < AQM_NHOST; i++) {
 		struct aqm_host *h = &q->host[i];
@@ -114,8 +115,10 @@ static u32 pop(struct aqm *q, struct aqm_flow *f)
 	if (f->tail_prev == id)
 		f->tail_prev = NONE;	/* the queue is down to one frame: head == tail */
 	f->qlen--;
-	if (!f->qlen)
+	if (!f->qlen) {
 		q->nflows--;
+		f->ovl = NONE;		/* an empty flow has no head to guard; ids are reused */
+	}
 	f->bytes -= QP(q, id)->len;
 	QP(q, id)->next = NONE;
 	return id;
@@ -128,8 +131,8 @@ static void drop(struct aqm *q, u32 id, u32 reason)
 		q->st.drop_codel++;
 	else if (reason == DR_OVER)
 		q->st.drop_over++;
-	else
-		q->st.drop_ack++;
+	else if (reason == DR_ACK)
+		q->st.drop_ack++;	/* DR_OVLD is counted in mark_over by overload_signal() */
 	q->drop(q->ctx, id, reason);
 }
 
@@ -207,14 +210,25 @@ static void overflow(struct aqm *q)
  * when that frame is ECN-capable (classic ECN; L4S frames have their own step). CoDel waits an interval (100 ms) of
  * standing queue before its first signal, longer than this buffer can hold one, so without this the only signal an
  * ECN flow gets before the queue overflows is the overflow drop. A head that is already marked is left as it is.
+ * On a line that clears ECN a mark never reaches the sender, so with F_OVLD_DROP the head is dropped instead, whatever
+ * its codepoint. The next drop in that flow waits until the frame behind it has left, one signal per head as the marks.
  */
-static void overload_mark(struct aqm *q, struct aqm_flow *f)
+static void overload_signal(struct aqm *q, struct aqm_flow *f)
 {
 	struct aqm_pkt *h;
-	u32 e;
+	u32 e, id;
 
 	if (f->head == NONE || (u32)f->qlen * q->nflows < q->st.backlog)
 		return;
+	if (q->cfg->feat & F_OVLD_DROP) {
+		if (f->head == f->ovl)
+			return;
+		id = pop(q, f);
+		f->ovl = f->head;
+		q->st.mark_over++;
+		drop(q, id, DR_OVLD);
+		return;
+	}
 	h = QP(q, f->head);
 	e = h->flags & PF_ECN;
 	if (e == 0 || e == 3 || (h->flags & PF_MARK) || ((q->cfg->feat & F_L4S) && (h->flags & PF_L4S)))
@@ -289,8 +303,8 @@ void aqm_enqueue(struct aqm *q, u32 id, u32 fi, u32 hi, u32 now)
 	}
 	if (q->st.backlog > q->cfg->cap)
 		overflow(q);
-	else if ((q->cfg->feat & F_ECN) && q->st.backlog > q->cfg->cap - (q->cfg->cap >> 2))
-		overload_mark(q, f);
+	else if ((q->cfg->feat & (F_ECN | F_OVLD_DROP)) && q->st.backlog > q->cfg->cap - (q->cfg->cap >> 2))
+		overload_signal(q, f);
 }
 
 /* --- dequeue ---------------------------------------------------------------------------------------------------- */
