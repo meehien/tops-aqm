@@ -21,7 +21,7 @@ void wrw(u32 a, u32 v) { memcpy(mem + a, &v, 4); }
 /* --- engine harness -------------------------------------------------------------------------------------------- */
 static struct aqm Q;
 static struct aqm_cfg C;
-static u32 dropped[AQM_NPKT], ndropped, dropreason[3];
+static u32 dropped[AQM_NPKT], ndropped, dropreason[4];
 static void on_drop(void *ctx, u32 id, u32 r) { (void)ctx; dropped[ndropped++ % AQM_NPKT] = id; dropreason[r]++; }
 
 #define MHZ 800u
@@ -42,7 +42,7 @@ static void setup(u32 feat, u32 cap, u32 ackf)
 	if (slots)	/* the records in 128-byte slots, as in the packet SRAM with DRAM buffers (D3) */
 		aqm_pool(&Q, slot, 7, AQM_NPKT);
 	ndropped = 0;
-	dropreason[0] = dropreason[1] = dropreason[2] = 0;
+	dropreason[0] = dropreason[1] = dropreason[2] = dropreason[3] = 0;
 }
 
 static void put(u32 id, u32 flow, u32 host, u32 len, u32 flags, u32 now)
@@ -134,15 +134,20 @@ static void t_hosts(void)
  * the control law: next = 109 + 100 / sqrt(1) = 209 ms, then 209 + 100 / sqrt(2) = 279.7 -> departure 280 ms, then
  * 279.7 + 100 / sqrt(3) = 337.4 (after the end at 300 ms): exactly three signals.
  */
+/*
+ * ecn 0: not-ECT frames, ECN off: dropped. 1: ECT(0), ECN on: marked. 2: ECT(1) on a direction with F_DROP_UP as
+ * tops.c sets it up (F_ECN and F_L4S off, F_OVLD_DROP on): classic CoDel, dropped at the same times.
+ */
 static void t_codel(int ecn)
 {
 	u32 t, id = 0, first = 0, ndrop = 0, nmark = 0, out, sig[8], ns = 0;
+	u32 feat = ecn == 1 ? 31 : ecn == 2 ? ((31 & ~(F_ECN | F_L4S)) | F_OVLD_DROP) : 31 & ~F_ECN;
 
-	setup(ecn ? 31 : 31 & ~F_ECN, 680, 0);
+	setup(feat, 680, 0);
 	for (t = 0; t < 300 * 1000; t += 500) {
 		u32 now = t * MHZ;
 
-		put(id % AQM_NPKT, 5, 1, 1514, ecn ? 2 : 0, now);
+		put(id % AQM_NPKT, 5, 1, 1514, ecn == 1 ? 2 : ecn == 2 ? 1 : 0, now);
 		id++;
 		if (t % 1000 == 0 && t) {
 			u32 before = ndropped;
@@ -169,10 +174,10 @@ static void t_codel(int ecn)
 	CHECK(first == 109000, "%s: first signal at %u us, want 109000", ecn ? "ecn" : "drop", first);
 	CHECK(ns == 3 && sig[0] == 109000 && sig[1] == 209000 && sig[2] == 280000, "%s: %u signals at %u %u %u",
 	      ecn ? "ecn" : "drop", ns, sig[0], ns > 1 ? sig[1] : 0, ns > 2 ? sig[2] : 0);
-	if (ecn)
+	if (ecn == 1)
 		CHECK(nmark == 3 && dropreason[0] == 0 && ndrop == 0, "ecn: marks %u, drops %u", nmark, dropreason[0]);
 	else
-		CHECK(dropreason[0] == 3 && nmark == 0, "drop: codel drops %u", dropreason[0]);
+		CHECK(dropreason[0] == 3 && nmark == 0, "drop (%d): codel drops %u marks %u", ecn, dropreason[0], nmark);
 }
 
 /* L4S: ECT(1) frames are marked when their sojourn is above 1 ms, never dropped by CoDel */
@@ -299,6 +304,53 @@ static void t_overmark(void)
 	for (i = 0; i < 36; i++)
 		put(i, 1, 1, 1514, 1, 0);
 	CHECK(Q.st.mark_over == 1, "ECT(1) without L4S marked %u", Q.st.mark_over);
+}
+
+/*
+ * F_OVLD_DROP (upload with F_DROP_UP): above 3/4 of the cap the flow with at least its share loses its head, any
+ * ECN codepoint, once per head: the next drop only after the frame behind the dropped one has left. Nothing is marked.
+ */
+static void t_overdrop(void)
+{
+	u32 i, out, marked = 0, feat = (31 & ~(F_ECN | F_L4S)) | F_OVLD_DROP;
+
+	setup(feat, 40, 0);
+	for (i = 0; i < 6; i++)
+		put(100 + i, 2, 1, 1514, 0, 0);
+	for (i = 0; i < 30; i++)
+		put(i, 1, 1, 1514, i & 3, 0);
+	/* the 31st frame (backlog 31 > 30) drops flow 1's head (id 0); the next ones wait: head 1 is guarded */
+	CHECK(Q.st.mark_over == 1 && dropreason[DR_OVLD] == 1 && dropped[0] == 0 && Q.st.backlog == 35,
+	      "first: signals %u ovld drops %u dropped %u backlog %u", Q.st.mark_over, dropreason[DR_OVLD], dropped[0],
+	      Q.st.backlog);
+	CHECK(Q.st.drop_over == 0 && Q.st.drop_codel == 0 && Q.st.drop_ack == 0, "other drop counters %u %u %u",
+	      Q.st.drop_over, Q.st.drop_codel, Q.st.drop_ack);
+	put(30, 1, 1, 1514, 2, 0);
+	CHECK(Q.st.mark_over == 1, "guarded head dropped again: %u", Q.st.mark_over);
+	put(106, 2, 1, 1514, 2, 0);
+	CHECK(Q.st.mark_over == 1, "thin flow signalled: %u", Q.st.mark_over);
+	/* serve until frame 1 (the guarded head of flow 1) has left; the next frame of flow 1 drops its new head */
+	for (i = 0; i < 4; i++) {
+		out = aqm_dequeue(&Q, 1);
+		if (out != AQM_NONE && (QP(&Q, out)->flags & PF_MARK))
+			marked++;
+	}
+	CHECK(Q.flow[1].head != 1, "frame 1 still the head of flow 1");
+	put(31, 1, 1, 1514, 0, 0);
+	CHECK(Q.st.mark_over == 2 && dropreason[DR_OVLD] == 2, "after the head left: signals %u drops %u", Q.st.mark_over,
+	      dropreason[DR_OVLD]);
+	while ((out = aqm_dequeue(&Q, 1)) != AQM_NONE)
+		if (QP(&Q, out)->flags & PF_MARK)
+			marked++;
+	CHECK(marked == 0 && Q.st.backlog == 0 && Q.nflows == 0, "marks %u backlog %u flows %u", marked, Q.st.backlog,
+	      Q.nflows);
+	CHECK(Q.flow[1].ovl == AQM_NONE && Q.flow[2].ovl == AQM_NONE, "guards cleared on empty flows: %u %u",
+	      Q.flow[1].ovl, Q.flow[2].ovl);
+	/* without F_OVLD_DROP and with F_ECN off nothing happens below the cap (as before) */
+	setup(31 & ~F_ECN, 40, 0);
+	for (i = 0; i < 36; i++)
+		put(i, 1, 1, 1514, 2, 0);
+	CHECK(Q.st.mark_over == 0 && ndropped == 0, "ECN off, no OVLD: signals %u drops %u", Q.st.mark_over, ndropped);
 }
 
 /* --- parser ---------------------------------------------------------------------------------------------------- */
@@ -487,10 +539,12 @@ int main(void)
 		t_hosts();
 		t_codel(0);
 		t_codel(1);
+		t_codel(2);
 		t_l4s();
 		t_ackf();
 		t_overflow();
 		t_overmark();
+		t_overdrop();
 		t_parse();
 		t_ce();
 		t_pacer(100);

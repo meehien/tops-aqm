@@ -758,6 +758,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	}
 	ac->interval = CFG->interval_us * MHZ;
 	ac->feat = CFG->feat;
+	if (!d && (CFG->feat & F_DROP_UP))	/* upload marks never reach the sender: drop instead (aqm.h) */
+		ac->feat = (ac->feat & ~(F_ECN | F_L4S)) | F_OVLD_DROP;
 	ac->cap = CFG->cap;
 	ac->mtu = 1514;
 	ac->quantum = 1514;

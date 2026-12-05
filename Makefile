@@ -5,7 +5,7 @@ CROSS ?= xtensa-dc233c_zephyr-elf-
 PACK  ?= scripts/npu-fw-pack.py
 CFLAGS = -O2 -mabi=call0 -mtext-section-literals -ffreestanding -fno-builtin -fno-jump-tables \
 	 -fno-tree-loop-distribute-patterns -nostdlib -Wall -Wextra -Wno-unused-parameter
-VER ?= aqm-5
+VER ?= aqm-6
 
 all: tops-aqm-offload.img tops-aqm-mgmt.img
 

@@ -37,7 +37,7 @@ runtime under it.
 The first command gives `tops-aqm-offload.img` for cores 0-3 and `tops-aqm-mgmt.img` for the management core, in
 MediaTek's NPU image format as `scripts/npu-fw-pack.py` writes it. The header time comes from SOURCE_DATE_EPOCH when
 it is set, which makes two builds of the same tree give the same images. The second command builds `aqm.c` and
-`parse.h` for the host. It then runs 1708 checks over both buffer layouts, one in the packet SRAM and one in DRAM.
+`parse.h` for the host. It then runs 1732 checks over both buffer layouts, one in the packet SRAM and one in DRAM.
 
 ## Install
 
@@ -102,6 +102,16 @@ before this mark the overflow drop was the only signal. In one 30 s upload with 
 overflow drops and no CE mark. Marking rewrites the IP header: TOS and checksum by RFC 1624 for IPv4, the traffic
 class for IPv6.
 
+Some ISPs clear the ECN field of outgoing packets. On such a line no upload mark reaches the receiver. The sender
+therefore never slows down on one, which leaves the upload queue at the cap. I measured this on an R4 Pro whose ISP
+clears ECN after its first router. During 8-flow uploads its queue held about 2800 of 3072 frames, although the AQM
+set 7000 to 9000 marks per second. Feature bit 32 makes the upload scheduler drop where it would mark. CoDel then
+drops ECT frames, ECT(1) frames are treated as classic ones (a drop at the L4S step for every frame above 1 ms would
+be far too much loss for an L4S sender) and above three quarters of the cap the flow's head is dropped instead of
+marked. The next such drop in that flow waits until the frame behind the dropped one has left, the same rate as the
+marks. These drops are counted with the overload signals. Download keeps marking, as its marks are set after the
+ISP.
+
 TX goes to QDMA with TPORT 5, as QDMA then queues the frame by its QID and sends it to the final port in the
 descriptor. Wi-Fi (WDMA) and MTK-tagged GDM
 ports get their PSE info words back from RX (command 0x1a). This is what lets offloaded Wi-Fi flows go through the
@@ -117,7 +127,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
 | 0x11 / 0x12 | upload / download rate in kbps (0 = no pacing) |
 | 0x13 / 0x14 | CoDel target / interval in us (default 5000 / 100000, the target is lowered as above) |
 | 0x15 | L4S step in us (default 1000) |
-| 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness (default 31) |
+| 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness, 32 drop instead of mark on upload (default 31) |
 | 0x17 | QID for a final port: port << 8 \| QID (0xff = the entry's own) |
 | 0x18 | cap: frames both directions may queue |
 | 0x1a / 0x1b | info ports (default 0x2302) / bits of RX word 4 handed back to them |
