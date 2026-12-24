@@ -1181,6 +1181,7 @@ struct mstate {
 	u32 wdt_last;		/* last watchdog reload */
 	u32 turn_first, turn_slot[NRX], turn_bad;	/* ring_turn(), turn_check() */
 	u32 txid[TXN];
+	u32 tx_info[3];		/* TX words 5-7 of the last frame for an info port, see tx_pass() */
 };
 /* read by the host (debugfs mem 0x300000 words 126/127): heartbeat about every millisecond, TX recoveries */
 #define HB_WORD		126
@@ -1430,6 +1431,7 @@ static u32 start(void)
 	m->ctx = m->done = 0;
 	m->tt[0] = m->tt[1] = 0;
 	m->rh[0] = m->rh[1] = 0;
+	m->tx_info[0] = m->tx_info[1] = m->tx_info[2] = 0;
 	m->sent = m->reclaimed = m->ringfull = m->loops = 0;
 	m->injected = 0;
 	m->recov = m->lost = m->failed = 0;
@@ -1485,15 +1487,21 @@ static void tx_pass(void)
 				 */
 				wrp(td + 16, ((tx & 0xf) << 16) | ((rdp(RXINFO(id)) & 0xff) << 8) |
 					    (rdp(RXINFO(id) + 4) & wm));
-				wrp(td + 20, rdp(RXINFO(id) + 8));
-				wrp(td + 24, rdp(RXINFO(id) + 12));
-				wrp(td + 28, rdp(RXINFO(id) + 16) & 0x7fffffffu);
+				m->tx_info[0] = rdp(RXINFO(id) + 8);
+				m->tx_info[1] = rdp(RXINFO(id) + 12);
+				m->tx_info[2] = rdp(RXINFO(id) + 16) & 0x7fffffffu;
 			} else {
+				/*
+				 * Nothing on the way to the WAN port was seen to use words 5-7, but 0 will not do: when a
+				 * short frame follows a long one at once, the long one can leave the TDMA with the words
+				 * of the short one, and a download with those of an ACK has no station and is lost. So
+				 * they stay as they were for the last frame with words of its own.
+				 */
 				wrp(td + 16, (tx & 0xf) << 16);	/* final PSE port */
-				wrp(td + 20, 0);
-				wrp(td + 24, 0);
-				wrp(td + 28, 0);
 			}
+			wrp(td + 20, m->tx_info[0]);
+			wrp(td + 24, m->tx_info[1]);
+			wrp(td + 28, m->tx_info[2]);
 			memw();
 			wrp(td + 4, D_LEN(w0 >> 16) | D_LS0);
 			m->txid[m->ctx] = id;
