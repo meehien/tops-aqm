@@ -217,6 +217,8 @@ static inline u32 ret_to(void)
 #define S_RX_LATE	24	/* frames that arrived after the stop: dropped, buffer posted again */
 #define S_RX_STALE	25	/* DRAM mode, IPv4: head copy whose IP length does not fit the frame length */
 #define S_RX_STALEFIX	26	/* ... and a second copy that does: the first one ran ahead of the frame's data */
+#define S_RX_TORN	27	/* 27: descriptors whose words 4-7 came after word 1, 28: or not at all (rx_words_late()) */
+#define S_RX_TAG	29	/* "TORN": this version counts them; the host reads the three words from STATS */
 
 /* mailbox */
 #ifdef MGMT
@@ -431,6 +433,24 @@ static inline void post_rx(u32 d, u32 buf)
 	wrp(d + 4, D_LEN(BUFSZ));	/* the caller's memw() stands before the CPU index */
 }
 
+/*
+ * The TDMA sets a done flag in RX words 1, 4 and 7. Word 1 says that the frame is there; the second half of the
+ * descriptor, with the PSE info that goes back in TX words 4-7, may be written after it. Wait for word 7 as well, 2 us
+ * at most. 1: it did not come. After TORN_OFF of these this is not how the hardware works, and nobody waits any more.
+ */
+#define TORN_WAIT	(2u * MHZ)
+#define TORN_OFF	64u
+
+static u32 rx_words_late(u32 d)
+{
+	u32 t0 = ccount(), late = 0;
+
+	while (!late && !(rd(d + 28) & D_DDONE))
+		late = ccount() - t0 > TORN_WAIT;
+	memw();
+	return late;
+}
+
 /* --- statistics words (STATS(core), copied to the management core's DTCM by command 0x22) ---------------------- */
 /* RX core */
 #define S_RX_FRAMES	0
@@ -526,6 +546,7 @@ static inline void rx_publish(u32 c, const u32 *qh, u32 num)
 
 static void rx_core(u32 c, u32 *wl)
 {
+	u32 torn[2] = { 0, 0 };		/* RX words 4-7 that came late, and that did not come */
 	struct pool *pl = POOL;
 	u16 *freel = FREEL, rxid[2][RXN];	/* rxid: the id posted in each slot of the two rings */
 	u32 st = STATS(c), nf = 0, next[2] = { 0, 0 }, rt[4] = { 0, 0, 0, 0 }, qh[2] = { 0, 0 };
@@ -548,8 +569,9 @@ static void rx_core(u32 c, u32 *wl)
 	for (id = base + 2 * rxn; id < end; id++)
 		freel[nf++] = id;
 	wr(C_FREE(c), nf);
-	for (k = 0; k <= S_RX_STALEFIX; k++)
+	for (k = 0; k <= S_RX_TORN + 1; k++)
 		wr(st + 4 * k, 0);
+	wr(st + 4 * S_RX_TAG, 0x4e524f54);
 	while (rd(C_STOP) < 1) {
 		loops++;
 		wdt_kick(c, wl);
@@ -600,6 +622,8 @@ static void rx_core(u32 c, u32 *wl)
 				}
 				late = 0;
 				memw();
+				if (torn[1] < TORN_OFF && !(rdp(d + 28) & D_DDONE))
+					torn[rx_words_late(d)]++;
 				buf = rdp(d);
 				len = D_GETLEN(w1);
 				w2 = rdp(d + 8);
@@ -750,6 +774,8 @@ static void rx_core(u32 c, u32 *wl)
 			wr(st + 4 * S_RX_HPERR, hperr);
 			wr(st + 4 * S_RX_STALE, stale);
 			wr(st + 4 * S_RX_STALEFIX, stalefix);
+			wr(st + 4 * S_RX_TORN, torn[0]);
+			wr(st + 4 * (S_RX_TORN + 1), torn[1]);
 		}
 	}
 	wr(st + 4 * S_RX_FRAMES, frames);
@@ -1209,7 +1235,7 @@ static u32 ring_drop(u32 *slot, u32 *ring)
 		w1 = rd(d + 4);
 		if (!(w1 & D_DDONE))
 			continue;
-		memw();
+		rx_words_late(d);	/* else a late word 7 lands in the descriptor that is posted here */
 		post_rx(d, rd(d));
 		memw();
 		wr(RX_CRX(r), slot[r]);
