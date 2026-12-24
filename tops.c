@@ -958,6 +958,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 					tt = rd(TXQ_T(d));
 				if (th - tt >= QN - 1) {
 					on_drop(&sc, id, DR_OVER);
+					txqfull++;
 				} else {
 					u32 e2 = TXQ(d) + (th % QN) * 8;
 
@@ -966,8 +967,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 					th++;
 					memw();
 					wr(TXQ_H(d), th);
+					byp++;
 				}
-				byp++;
 				continue;
 			}
 			p.w0 = w0;
