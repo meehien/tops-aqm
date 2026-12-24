@@ -218,6 +218,8 @@ static inline u32 ret_to(void)
 #define S_RX_STALE	25	/* DRAM mode, IPv4: head copy whose IP length does not fit the frame length */
 #define S_RX_STALEFIX	26	/* ... and a second copy that does: the first one ran ahead of the frame's data */
 #define S_RX_TORN	27	/* 27: descriptors whose words 4-7 came after word 1, 28: or not at all (rx_words_late()) */
+#define S_TX_SHIELDS	0	/* STATS(4), written by stats(): frames sent by tx_shield() */
+#define S_TX_STAG	1	/* "SHLD": this version counts them */
 #define S_RX_TAG	29	/* "TORN": this version counts them; the host reads the three words from STATS */
 
 /* mailbox */
@@ -249,6 +251,7 @@ struct shcfg {
 	u32 w4_copy;		/* bits of RX word 4 handed back to those ports */
 	u32 chunk[2];		/* DRAM chunks from the host (0: none; both set: frames in DRAM) */
 	u32 cap_req;		/* command 0x18 (0: the default of the pool in use) */
+	u32 shield;		/* command 0x1d: shorter frames get a tx_shield() when they need one; 0: none */
 };
 #define CFG		((volatile struct shcfg *)C_CFG)
 
@@ -1182,6 +1185,8 @@ struct mstate {
 	u32 turn_first, turn_slot[NRX], turn_bad;	/* ring_turn(), turn_check() */
 	u32 txid[TXN];
 	u32 tx_info[3];		/* TX words 5-7 of the last frame for an info port, see tx_pass() */
+	u32 tx_own;		/* the last frame in the ring was one for an info port */
+	u32 shields;
 };
 /* read by the host (debugfs mem 0x300000 words 126/127): heartbeat about every millisecond, TX recoveries */
 #define HB_WORD		126
@@ -1202,6 +1207,7 @@ static void defaults(void)
 	CFG->feat = F_ECN | F_L4S | F_ACKF_UP | F_ACKF_DOWN | F_HOSTS;
 	CFG->cap = 400;
 	CFG->cap_req = 0;
+	CFG->shield = 1024;
 	CFG->chunk[0] = CFG->chunk[1] = 0;
 	CFG->overhead = 24;
 	for (k = 0; k < 16; k++)
@@ -1432,6 +1438,7 @@ static u32 start(void)
 	m->tt[0] = m->tt[1] = 0;
 	m->rh[0] = m->rh[1] = 0;
 	m->tx_info[0] = m->tx_info[1] = m->tx_info[2] = 0;
+	m->tx_own = m->shields = 0;
 	m->sent = m->reclaimed = m->ringfull = m->loops = 0;
 	m->injected = 0;
 	m->recov = m->lost = m->failed = 0;
@@ -1450,11 +1457,37 @@ static u32 start(void)
 	return 0;
 }
 
+/*
+ * A short frame that nobody gets, between a frame for an info port and a short one with other words 5-7: the frame in
+ * front can leave the TDMA with the words of the next one (see tx_pass()), and those are its own again then. It has to
+ * go through QDMA like the others, to PSE port 7 (DROP) from there. Sent to the drop port at once it does not help
+ * (measured). Not needed behind a frame for another port, which has no use for these words.
+ */
+static void tx_shield(void)
+{
+	struct mstate *m = MS;
+	u32 td = TXRING + m->ctx * 32;
+
+	wrp(td, PKT(POOL->nbuf));		/* whatever is in there */
+	wrp(td + 8, 5u << 24);			/* TPORT 5: CDM6 -> QDMA */
+	wrp(td + 12, rdp(TXRING + (m->ctx + TXN - 1) % TXN * 32 + 12));	/* QID of the frame in front */
+	wrp(td + 16, 7u << 16);			/* DROP */
+	wrp(td + 20, m->tx_info[0]);
+	wrp(td + 24, m->tx_info[1]);
+	wrp(td + 28, m->tx_info[2]);
+	memw();
+	wrp(td + 4, D_LEN(64) | D_LS0);
+	m->txid[m->ctx] = 0xffffffffu;		/* no buffer to return */
+	m->ctx = (m->ctx + 1) % TXN;
+	m->shields++;
+}
+
 /* one pass of the TX owner: frames from both schedulers into the ring, finished ones back to their owners */
 static void tx_pass(void)
 {
 	struct mstate *m = MS;
 	u32 d, got = 0, ret = 0, info = CFG->info_ports, wm = CFG->w4_copy & ~0x800fff00u, o = 0;
+	u32 shield = CFG->shield;
 
 	m->loops++;
 	for (d = 0; d < 2; d++) {
@@ -1462,20 +1495,33 @@ static void tx_pass(void)
 
 		memw();
 		while (t != h && n < 32) {
-			u32 e = TXQ(d) + (t % QN) * 8, w0, tx, id, td;
+			u32 e = TXQ(d) + (t % QN) * 8, w0, tx, id, td, own;
 
-			if (((m->ctx + 1) % TXN) == m->done) {
+			if ((m->done + TXN - 1 - m->ctx) % TXN < 2) {	/* room for a tx_shield(), too */
 				m->ringfull++;
 				break;
 			}
 			w0 = rdp(e);
 			tx = rdp(e + 4);
 			id = w0 & 0xffff;
+			own = info & (1u << (tx & 0xf));
+			if (own) {
+				u32 w5 = rdp(RXINFO(id) + 8), w6 = rdp(RXINFO(id) + 12);
+				u32 w7 = rdp(RXINFO(id) + 16) & 0x7fffffffu;
+
+				if (m->tx_own && (w0 >> 16) < shield &&
+				    (w5 != m->tx_info[0] || w6 != m->tx_info[1] || w7 != m->tx_info[2]))
+					tx_shield();
+				m->tx_info[0] = w5;
+				m->tx_info[1] = w6;
+				m->tx_info[2] = w7;
+			}
+			m->tx_own = own;
 			td = TXRING + m->ctx * 32;
 			wrp(td, PKT(id));
 			wrp(td + 8, 5u << 24);			/* TPORT 5: CDM6 -> QDMA */
 			wrp(td + 12, ((tx >> 4) & 0xf) << 8);	/* QID */
-			if (info & (1u << (tx & 0xf))) {
+			if (own) {
 				/*
 				 * Wi-Fi and MTK-tagged ports: the frame's PSE info as it came in. RX words 5-7 go back
 				 * in TX words 5-7 (the Wi-Fi info is in w6: 0x20008 for WDMA0 on an R4 Pro), RX w2 7:0
@@ -1487,9 +1533,6 @@ static void tx_pass(void)
 				 */
 				wrp(td + 16, ((tx & 0xf) << 16) | ((rdp(RXINFO(id)) & 0xff) << 8) |
 					    (rdp(RXINFO(id) + 4) & wm));
-				m->tx_info[0] = rdp(RXINFO(id) + 8);
-				m->tx_info[1] = rdp(RXINFO(id) + 12);
-				m->tx_info[2] = rdp(RXINFO(id) + 16) & 0x7fffffffu;
 			} else {
 				/*
 				 * Nothing on the way to the WAN port was seen to use words 5-7, but 0 will not do: when a
@@ -1523,7 +1566,7 @@ static void tx_pass(void)
 	while (m->done != m->ctx && (rdp(TXRING + m->done * 32 + 4) & D_DDONE)) {
 		u32 id = m->txid[m->done];
 
-		if (id == 0xffffffffu) {	/* a test descriptor (0x24): nothing to return */
+		if (id == 0xffffffffu) {	/* tx_shield() or a test descriptor (0x24): nothing to return */
 			m->done = (m->done + 1) % TXN;
 			continue;
 		}
@@ -1604,6 +1647,7 @@ static void tx_recover(void)
 	wr(RET_H(0, 0), m->rh[0]);
 	wr(RET_H(1, 0), m->rh[1]);
 	m->ctx = m->done = 0;
+	m->tx_own = 0;
 	wr(TX_BASE, TXRING);
 	wr(TX_CNT, TXN);
 	wr(TX_CTX, 0);
@@ -1851,6 +1895,8 @@ static void stats(void)
 	OUTW[81] = m->recov;
 	OUTW[82] = m->lost;
 	OUTW[86] = m->failed;
+	wr(STATS(4) + 4 * S_TX_SHIELDS, m->shields);
+	wr(STATS(4) + 4 * S_TX_STAG, 0x444c4853);
 	OUTW[87] = OUTW[HB_WORD];	/* the heartbeat (ms) when these counters were taken */
 	/* the NPU watchdogs: mode and counter of the management core (104/105) and cluster cores 0-3 (106-113) */
 	for (k = 0; k < 5; k++) {
@@ -1892,6 +1938,7 @@ static u32 command(u32 cmd, u32 arg)
 			return 0x11;
 		CFG->chunk[arg & 1] = arg & ~1u;
 		return 0;
+	case 0x1d: CFG->shield = arg; return 0;
 	case 0x20: return start();
 	case 0x21: return stop();
 	case 0x22: stats(); return 0;
