@@ -154,6 +154,7 @@ static inline u32 HDR(u32 id)
  * queue heads); the schedulers take the lower number first, and only once the other core has got past it. start()
  * sends frames of its own to find out which ring comes next (ring_turn()). C_ORDER 0: the rings are not filled in
  * turn (one gets everything), or the turn broke later on (turn_check(), TURN_WAIT); they are read as they fill then.
+ * The numbers go on meanwhile, so turn_check() can switch the order on again once the rings agree with them.
  */
 #define C_ORDER		0x09818980u
 #define C_RXFIRST	0x09818984u
@@ -220,6 +221,7 @@ static inline u32 ret_to(void)
 #define S_RX_TORN	27	/* 27: descriptors whose words 4-7 came after word 1, 28: or not at all (rx_words_late()) */
 #define S_TX_SHIELDS	0	/* STATS(4), written by stats(): frames sent by tx_shield() */
 #define S_TX_STAG	1	/* "SHLD": this version counts them */
+#define S_TX_TURNLOST	8	/* how often the order of the RX rings was lost since the start, see turn_check() */
 #define S_RX_TAG	29	/* "TORN": this version counts them; the host reads the three words from STATS */
 #define S_RX_SHORT	30	/* frames that were padded */
 
@@ -570,7 +572,7 @@ static void rx_core(u32 c, u32 *wl)
 	u32 frames = 0, bytes = 0, up = 0, down = 0, big = 0, qfull = 0, nofree = 0, nonip = 0, loops = 0, pack = 0;
 	u32 w4s[2] = { 0, 0 }, w7s[2] = { 0, 0 }, w5u = 0, w6u = 0, w2u = 0, w3u = 0, hperr = 0, stale = 0, stalefix = 0;
 	u32 seq[2], turn, late = 0, t_late = 0;		/* number of the next frame in each ring, and whose turn it is */
-	u32 shrt = 0;
+	u32 shrt = 0, ordered = 1;	/* what C_ORDER was in the round before */
 	u32 rxn = pl->rxn;
 
 	/* the management core posted ids base + k * rxn + i in ring 2c + k (start()) */
@@ -611,6 +613,16 @@ static void rx_core(u32 c, u32 *wl)
 		{
 			u32 order = rd(C_ORDER), info = CFG->info_ports, n, took[2] = { 0, 0 };
 
+			if (order != ordered) {
+				if (order) {	/* it came back: go on with the older of the two frames */
+					turn = (s32)(seq[1] - seq[0]) < 0;
+					if (seq[turn ^ 1] - seq[turn] > 2 * rxn) {	/* see turn_check() */
+						wr(C_ORDER, 0);
+						order = 0;
+					}
+				}
+				ordered = order;
+			}
 			for (n = 0; n < 16; n++) {
 				u32 d, w1, w2, w3, buf, len, least, dest, dir, e, byp;
 				struct frame f;
@@ -740,7 +752,8 @@ static void rx_core(u32 c, u32 *wl)
 				next[k] = (next[k] + 1) & (rxn - 1);
 				seq[k] += NRX;
 				took[k] = 1;
-				turn = k ^ 1;
+				/* with the order the older of the two frames: one ring may still be behind after a fault */
+				turn = order ? (s32)(seq[1] - seq[0]) < 0 : k ^ 1;
 				/*
 				 * not only at the end of the round: the scheduler holds the other core's frames back until
 				 * this core is past them, and with whole rounds the two cores end up working in turns
@@ -1209,6 +1222,7 @@ struct mstate {
 	u32 hb_stopped;		/* test (command 0x25): the heartbeat stops, the host supervisor must restart us */
 	u32 wdt_last;		/* last watchdog reload */
 	u32 turn_first, turn_slot[NRX], turn_bad;	/* ring_turn(), turn_check() */
+	u32 turn_on, turn_good, turn_sum, turn_lost;
 	u32 txid[TXN];
 	u32 tx_info[3];		/* TX words 5-7 of the last frame for an info port, see tx_pass() */
 	u32 tx_own;		/* the last frame in the ring was one for an info port */
@@ -1338,11 +1352,13 @@ static u32 ring_turn(void)
 	m->turn_first = (last + 1) % NRX;
 	for (r = 0; r < NRX; r++)
 		m->turn_slot[r] = slot[r];
-	m->turn_bad = 0;
+	m->turn_bad = m->turn_good = m->turn_sum = m->turn_lost = 0;
+	m->turn_on = row >= NRX;
+	wr(STATS(4) + 4 * S_TX_TURNLOST, 0);
 	wr(C_RXFIRST, m->turn_first);
 	wr(C_RXSEQ(0), 0);
 	wr(C_RXSEQ(1), 0);
-	wr(C_ORDER, row == NRX);
+	wr(C_ORDER, m->turn_on);
 	return 0;
 }
 
@@ -1352,25 +1368,53 @@ static u32 ring_turn(void)
  * and the first ring also before the last, which can only make it smaller. A ring left out, or two places for one
  * frame, shows in most looks from then on, but not in all (all rings equal looks right again), so a look that is
  * right only takes back a quarter of one that is not.
+ *
+ * With the order off (one frame more than TURN_WAIT late is enough) the same looks tell when it can come back: the
+ * numbers still count the places in the rings, so they are right as long as no ring was left out. It takes a row of
+ * looks that are all right, twice as many after every loss, so that a fault that stays costs a wait of TURN_WAIT now
+ * and then, not all the time. With a ring left out one of the four places in the turn still looks right, and frames in
+ * groups of four show no other. So only a look at another place than the one before counts, and after a ring was left
+ * out the order stays off until the next start. The looks cannot see a ring that is ahead by whole rounds of its
+ * slots, 4 * rxn numbers each. So the two rings of a core and the two cores must also be close together when the order
+ * comes back; if they only lag, a later look will do.
  */
 #define TURN_BAD	64u
+#define TURN_GOOD	2048u
 
 static void turn_check(void)
 {
 	struct mstate *m = MS;
-	u32 k, r, was, has, bad = 0, rxn = POOL->rxn;
+	u32 k, r, was, has, bad = 0, sum = 0, rxn = POOL->rxn, order = rd(C_ORDER);
 
-	if (!rd(C_ORDER))
-		return;
+	if (m->turn_on && !order) {
+		m->turn_on = m->turn_good = 0;
+		m->turn_lost++;
+		wr(STATS(4) + 4 * S_TX_TURNLOST, m->turn_lost);
+	}
 	r = m->turn_first;
 	has = (rd(RX_DRX(r)) - m->turn_slot[r]) & (rxn - 1);
 	for (k = NRX; k-- > 0;) {
 		was = has;
 		r = (m->turn_first + k) % NRX;
 		has = (rd(RX_DRX(r)) - m->turn_slot[r]) & (rxn - 1);
+		sum += has;
 		/* the first ring, read first, against the last: 0 or 1 ahead, or behind if frames came; else see above */
 		if (k == NRX - 1 ? ((was - has) & (rxn - 1)) - 2 < rxn / 2 - 2 : ((has - was) & (rxn - 1)) >= rxn / 2)
 			bad = 1;
+	}
+	if (!order) {
+		if (bad)
+			m->turn_good = 0;
+		else if ((sum - m->turn_sum) % NRX)
+			m->turn_good++;
+		m->turn_sum = sum;
+		if (m->turn_good >= TURN_GOOD << (m->turn_lost < 8 ? m->turn_lost : 8) &&
+		    rd(C_RXSEQ(0)) - rd(C_RXSEQ(1)) + 2 * rxn <= 4 * rxn) {
+			m->turn_bad = 0;
+			m->turn_on = 1;
+			wr(C_ORDER, 1);
+		}
+		return;
 	}
 	m->turn_bad = bad ? m->turn_bad + 4 : m->turn_bad - !!m->turn_bad;
 	if (m->turn_bad >= TURN_BAD)

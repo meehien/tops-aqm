@@ -125,7 +125,8 @@ How many there were is in the first word at 0x0983c400 after command 0x22.
 
 The hardware fills the four RX rings in turn, and two cores empty them. The RX cores number the frames by their place in
 the rings and the schedulers take them by number, so a flow stays in order. If the turn ever breaks, the program goes
-on without this. Bit 8 of statistics word 1 shows whether the order is kept.
+on without this, until the rings have agreed with the numbers for a while. Bit 8 of statistics word 1 shows whether the
+order is kept, the word at 0x0983c420 how often it was lost since the start.
 
 ### Host commands
 
