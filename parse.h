@@ -82,7 +82,7 @@ static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u
 	if (et == 0x0800) {
 		u32 ihl = (fb(f, off) & 0xf) * 4, tot = fbe16(f, off + 2), frag = fbe16(f, off + 6) & 0x3fff;
 
-		if ((fb(f, off) >> 4) != 4 || ihl < 20 || off + ihl + 20 > 4 * PW)
+		if ((fb(f, off) >> 4) != 4 || ihl < 20 || off + ihl + 20 > 4 * PW || off + ihl > f->len)
 			return;
 		m->ip = 4;
 		m->l3 = off;
@@ -98,7 +98,7 @@ static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u
 			paylen = tot > ihl ? tot - ihl : 0;
 		}
 	} else if (et == 0x86dd) {
-		if ((fb(f, off) >> 4) != 6)
+		if ((fb(f, off) >> 4) != 6 || off + 40 > f->len)
 			return;
 		m->ip = 6;
 		m->l3 = off;
@@ -113,7 +113,7 @@ static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u
 		return;
 	}
 	m->host = mix(hk) % AQM_NHOST;
-	if ((proto == 6 || proto == 17) && l4 + 4 <= 4 * PW) {
+	if ((proto == 6 || proto == 17) && l4 + 4 <= 4 * PW && l4 + 4 <= f->len) {
 		sport = fbe16(f, l4);
 		dport = fbe16(f, l4 + 2);
 	}
@@ -122,14 +122,14 @@ static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u
 	m->sig = (n >> 16) ^ n;
 	if (proto != 6 && proto != 17)
 		return;
-	if (proto == 6 && l4 + 20 <= 4 * PW) {
+	if (proto == 6 && l4 + 20 <= 4 * PW && l4 + 20 <= f->len) {
 		u32 doff, flags, o, ok = 1;
 
 		if (paylen > 60)	/* more than any TCP header: it carries data */
 			return;
 		doff = (fb(f, l4 + 12) >> 4) * 4;
 		flags = fb(f, l4 + 13);
-		if (doff < 20 || paylen != doff || flags != 0x10 || l4 + doff > 4 * PW)
+		if (doff < 20 || paylen != doff || flags != 0x10 || l4 + doff > 4 * PW || l4 + doff > f->len)
 			return;
 		/* options: only EOL, NOP and timestamps keep it filterable (no SACK, no window scale changes) */
 		for (o = l4 + 20; o < l4 + doff;) {
@@ -194,6 +194,21 @@ static inline void wb(u32 base, u32 off, u32 v)
 static inline u32 rb(u32 base, u32 off)
 {
 	return (rdw(base + (off & ~3u)) >> ((off & 3) * 8)) & 0xff;
+}
+
+/* zeros behind the end of a short frame, up to to (64 at most), not what the buffer held before; f->len stays */
+static inline void pad_head(struct frame *f, u32 to)
+{
+	u32 k = f->len / 4;
+
+	if (f->len & 3) {
+		f->w[k] = fw(f, k) & ((1u << (f->len & 3) * 8) - 1);
+		wrw(f->base + 4 * k, f->w[k]);
+		k++;
+	}
+	f->have &= (1u << k) - 1;
+	for (; 4 * k < to; k++)
+		wrw(f->base + 4 * k, 0);
 }
 
 /* set the ECN field of the frame at base (IP header at l3) to CE; IPv4 header checksum by RFC 1624 */

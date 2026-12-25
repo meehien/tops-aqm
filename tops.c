@@ -221,6 +221,7 @@ static inline u32 ret_to(void)
 #define S_TX_SHIELDS	0	/* STATS(4), written by stats(): frames sent by tx_shield() */
 #define S_TX_STAG	1	/* "SHLD": this version counts them */
 #define S_RX_TAG	29	/* "TORN": this version counts them; the host reads the three words from STATS */
+#define S_RX_SHORT	30	/* frames that were padded */
 
 /* mailbox */
 #ifdef MGMT
@@ -460,7 +461,7 @@ static u32 rx_words_late(u32 d)
 #define S_RX_BYTES	1
 #define S_RX_UP		2
 #define S_RX_DOWN	3
-#define S_RX_BIG	4	/* more than one descriptor or longer than a buffer: dropped */
+#define S_RX_BIG	4	/* more than one descriptor, longer than a buffer or no Ethernet header: dropped */
 #define S_RX_QFULL	5	/* scheduler input full: dropped */
 #define S_RX_NOFREE	6	/* no free buffer: dropped */
 #define S_RX_NONIP	7
@@ -516,7 +517,7 @@ static inline u32 head_fits(struct frame *f)
 	if ((w3 & 0xffff) != 0x0008)		/* EtherType bytes 12-13 not 0x0800 */
 		return 1;
 	tot = ((w4 & 0xff) << 8) | ((w4 >> 8) & 0xff);
-	return tot + 14 == f->len || (f->len == 60 && tot + 14 < 60);
+	return tot + 14 == f->len || (f->len <= 60 && tot + 14 < f->len);	/* or padded */
 }
 
 static inline u32 head_get(u32 id, struct frame *f, u32 *stale, u32 *fixed)
@@ -532,6 +533,17 @@ static inline u32 head_get(u32 id, struct frame *f, u32 *stale, u32 *fixed)
 	if (head_fits(f))
 		(*fixed)++;
 	return 0;
+}
+
+/*
+ * Pad a frame that is shorter than its MAC would send, from Wi-Fi or because the PPE took a header off it. The MAC is
+ * not trusted to do it: frames of up to 40 bytes got a wrong CRC on the way to the switch and stopped its queue
+ * (MediaTek's Ethernet driver pads them in software for that). @f: the head as head_get() left it. 0: done.
+ */
+static u32 frame_pad(u32 id, struct frame *f, u32 to)
+{
+	pad_head(f, to);
+	return POOL->dram ? hp_copy(HDR(id), PKT(id), WBLEN) : 0;
 }
 
 #define FREEL		((u16 *)(DTCM + 0x400))
@@ -558,6 +570,7 @@ static void rx_core(u32 c, u32 *wl)
 	u32 frames = 0, bytes = 0, up = 0, down = 0, big = 0, qfull = 0, nofree = 0, nonip = 0, loops = 0, pack = 0;
 	u32 w4s[2] = { 0, 0 }, w7s[2] = { 0, 0 }, w5u = 0, w6u = 0, w2u = 0, w3u = 0, hperr = 0, stale = 0, stalefix = 0;
 	u32 seq[2], turn, late = 0, t_late = 0;		/* number of the next frame in each ring, and whose turn it is */
+	u32 shrt = 0;
 	u32 rxn = pl->rxn;
 
 	/* the management core posted ids base + k * rxn + i in ring 2c + k (start()) */
@@ -575,6 +588,7 @@ static void rx_core(u32 c, u32 *wl)
 	for (k = 0; k <= S_RX_TORN + 1; k++)
 		wr(st + 4 * k, 0);
 	wr(st + 4 * S_RX_TAG, 0x4e524f54);
+	wr(st + 4 * S_RX_SHORT, 0);
 	while (rd(C_STOP) < 1) {
 		loops++;
 		wdt_kick(c, wl);
@@ -598,7 +612,7 @@ static void rx_core(u32 c, u32 *wl)
 			u32 order = rd(C_ORDER), info = CFG->info_ports, n, took[2] = { 0, 0 };
 
 			for (n = 0; n < 16; n++) {
-				u32 d, w1, w2, w3, buf, len, dest, dir, e, byp;
+				u32 d, w1, w2, w3, buf, len, least, dest, dir, e, byp;
 				struct frame f;
 				struct meta m;
 
@@ -642,8 +656,9 @@ static void rx_core(u32 c, u32 *wl)
 				f.base = HDR(id);
 				f.len = len;
 				f.have = 0;
+				least = dest == 1 ? 64 : 60;	/* GDM1: with the tag of 4 bytes the switch takes out */
 				byp = dest != wan && ((rdp(d + 16) >> 16) & 0xf) != wan;
-				if (!(w1 & D_LS0) || len > BUFSZ || len < 60) {
+				if (!(w1 & D_LS0) || len > BUFSZ || len < 14) {
 					big++;
 					post_rx(d, buf);		/* the same buffer again: frame dropped */
 				} else if (qh[dir] - qt[dir] >= QN - 1 && (qt[dir] = rd(RXQ_T(c, dir)),
@@ -656,6 +671,9 @@ static void rx_core(u32 c, u32 *wl)
 				} else if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
 					hperr++;		/* the head did not arrive: frame dropped */
 					post_rx(d, buf);
+				} else if (len < least && frame_pad(id, &f, least)) {
+					hperr++;
+					post_rx(d, buf);
 				} else {
 					{
 						/*
@@ -665,6 +683,10 @@ static void rx_core(u32 c, u32 *wl)
 						u32 te = w2 & 0x3f;
 
 						classify(&f, dir == 0, te >= 2 ? te : 0, w3 >> 16, &m);
+					}
+					if (len < least) {
+						shrt++;
+						len = least;
 					}
 					if (!m.ip)
 						nonip++;
@@ -779,6 +801,7 @@ static void rx_core(u32 c, u32 *wl)
 			wr(st + 4 * S_RX_STALEFIX, stalefix);
 			wr(st + 4 * S_RX_TORN, torn[0]);
 			wr(st + 4 * (S_RX_TORN + 1), torn[1]);
+			wr(st + 4 * S_RX_SHORT, shrt);
 		}
 	}
 	wr(st + 4 * S_RX_FRAMES, frames);
@@ -802,6 +825,7 @@ static void rx_core(u32 c, u32 *wl)
 	wr(st + 4 * S_RX_HPERR, hperr);
 	wr(st + 4 * S_RX_STALE, stale);
 	wr(st + 4 * S_RX_STALEFIX, stalefix);
+	wr(st + 4 * S_RX_SHORT, shrt);
 	/*
 	 * Stopped: report it, then keep the rings moving until the management core has turned the TDMA off (C_GO 0),
 	 * so that a frame that still arrives is dropped and its buffer posted again. A frame that came after the stop

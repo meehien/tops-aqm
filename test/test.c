@@ -524,7 +524,7 @@ static void t_parse(void)
 	static const unsigned char ts[12] = { 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2 };
 	static const unsigned char sack[12] = { 1, 1, 5, 10, 0, 0, 0, 1, 0, 0, 0, 2 };
 	struct meta m, m2;
-	u32 len;
+	u32 len, i;
 
 	len = build(0, 0, 0, 0x02, 6, 0x10, 0, ts, 12);
 	parse_one(0, len, 1, 0, &m);
@@ -533,9 +533,42 @@ static void t_parse(void)
 	len = build(0, 0, 0, 0, 6, 0x10, 100, ts, 12);
 	parse_one(0, len, 1, 0, &m);
 	CHECK(!(m.flags & PF_PACK), "data is not a pure ack");
+	/* a frame that ends before its headers is not parsed from what the buffer held before it */
+	len = build(0, 0, 0, 0, 6, 0x10, 0, 0, 0);
+	parse_one(0, len, 1, 0, &m);
+	CHECK(len == 54 && (m.flags & PF_PACK) && m.ack == 0xdeadbeef, "v4 ack of 54 bytes: len %u flags %x", len, m.flags);
+	parse_one(0, 53, 1, 0, &m2);
+	CHECK(m2.ip == 4 && !(m2.flags & PF_PACK) && m2.flow == m.flow, "cut in the TCP header: ip %u flags %x", m2.ip, m2.flags);
+	parse_one(0, 37, 1, 0, &m2);
+	CHECK(m2.ip == 4 && !(m2.flags & PF_PACK) && m2.host == m.host, "cut in the ports: ip %u flags %x", m2.ip, m2.flags);
+	parse_one(0, 33, 1, 0, &m2);
+	CHECK(m2.ip == 0 && m2.flags == 0, "cut in the IPv4 header: ip %u flags %x", m2.ip, m2.flags);
+	len = build(0, 0, 1, 0, 6, 0x10, 0, 0, 0);
+	parse_one(0, len, 1, 0, &m);
+	CHECK(len == 74 && m.ip == 6 && (m.flags & PF_PACK), "v6 ack of 74 bytes: len %u ip %u flags %x", len, m.ip, m.flags);
+	parse_one(0, 73, 1, 0, &m2);
+	CHECK(m2.ip == 6 && !(m2.flags & PF_PACK), "v6 cut in the TCP header: ip %u flags %x", m2.ip, m2.flags);
+	parse_one(0, 53, 1, 0, &m2);
+	CHECK(m2.ip == 0 && m2.flags == 0, "cut in the IPv6 header: ip %u flags %x", m2.ip, m2.flags);
 	len = build(0, 0, 0, 0, 6, 0x18, 0, ts, 12);
 	parse_one(0, len, 1, 0, &m);
 	CHECK(!(m.flags & PF_PACK), "PSH|ACK is not filterable");
+	/* a short frame gets zeros up to 60 or 64 bytes, and nothing else changes */
+	for (len = 14; len < 60; len++) {
+		struct frame f = { 1024, len, 0, { 0 } };
+		u32 to = len & 1 ? 60 : 64, bad = 0, k;
+
+		for (i = 0; i < 128; i++)
+			mem[1024 + i] = i + 1;
+		for (k = 0; k < PW; k++)
+			fw(&f, k);
+		pad_head(&f, to);
+		for (i = 0; i < 128; i++)
+			bad += mem[1024 + i] != (i >= len && i < to ? 0 : i + 1);
+		for (k = 0; k < to; k++)
+			bad += fb(&f, k) != (k < len ? k + 1 : 0);
+		CHECK(!bad && f.len == len, "pad %u to %u: %u bytes wrong", len, to, bad);
+	}
 	len = build(0, 0, 0, 0, 6, 0x10, 0, sack, 12);
 	parse_one(0, len, 1, 0, &m);
 	CHECK(!(m.flags & PF_PACK), "SACK is not filterable");
