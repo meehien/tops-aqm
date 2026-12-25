@@ -1375,6 +1375,8 @@ static void turn_check(void)
 		wr(C_ORDER, 0);
 }
 
+static u32 stop(void);
+
 static u32 start(void)
 {
 	struct mstate *m = MS;
@@ -1474,9 +1476,11 @@ static u32 start(void)
 	m->stall_t0 = ccount();
 	wr(C_GO, 1);
 	memw();
-	if (all_ready(1))
-		return 0x200;
 	m->running = 1;
+	if (all_ready(1)) {
+		stop();			/* else the cores that do run never wait for a start again */
+		return 0x200;
+	}
 	to_host(0, MSG_TOPS_LIVE, 0);
 	return 0;
 }
