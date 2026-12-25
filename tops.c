@@ -479,7 +479,7 @@ static inline void post_rx(u32 d, u32 buf)
  */
 #define TORN_WAIT	(2u * MHZ)
 #define TORN_OFF	64u
-#define TORN_LATE	(3u * MHZ / 2)	/* from the first look at word 7 to the late one, about as it was */
+#define TORN_LATE	(3u * MHZ)	/* from the first look at word 7 to the late one, not less than it was */
 
 static u32 rx_words_late(u32 d)
 {
