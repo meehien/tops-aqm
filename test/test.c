@@ -756,6 +756,163 @@ static void t_parse(void)
 	CHECK(m.ip == 0 && m.flags == 0, "non-IP");
 }
 
+/* classify() without its short way for IPv4, as it was */
+static void classify_long(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe, struct meta *m)
+{
+	u32 off = 12, et, n;
+
+	m->ack = 0;
+	m->flags = 0;
+	m->l3 = 0;
+	m->ip = 0;
+	m->host = 0;
+	m->sig = foe & 0xffff;
+	m->flow = (foe ^ (foe >> 8)) % AQM_NFLOW;
+	et = fbe16(f, off);
+	for (n = 0; n < 2 && (et == 0x8100 || et == 0x88a8); n++) {
+		off += 4;
+		et = fbe16(f, off);
+	}
+	classify_l3(f, et, n ? off + 2 : 14, dir_up, tops_entry, m);
+}
+
+static u32 rnd(void)
+{
+	static u32 x = 2463534242u;
+
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	return x;
+}
+
+/* what classify() and classify_long() make of the frame at mem[0]; 1: they differ */
+static u32 short_differs(u32 len, u32 up, u32 te, u32 *trailer, u32 *pack)
+{
+	struct frame f = { 0, len, 0, { 0 } }, g = f;
+	u32 shortway = (rdw(12) & 0x00ffffff) == 0x00450008;
+	struct meta m, m2;
+
+	memset(&m, 0xa5, sizeof(m));
+	memset(&m2, 0xa5, sizeof(m2));
+	classify(&f, up, te, 0x1abc, &m);
+	classify_long(&g, up, te, 0x1abc, &m2);
+	/* the one difference: a frame with a trailer is no pure ACK the short way */
+	if (shortway && len > 14 + 20 + 60 && (m2.flags & PF_PACK) && !(m.flags & PF_PACK)) {
+		m2.flags &= ~PF_PACK;
+		m2.ack = 0;
+		(*trailer)++;
+	}
+	*pack += !!(m.flags & PF_PACK);
+	return m.ack != m2.ack || m.sig != m2.sig || m.host != m2.host || m.flow != m2.flow || m.flags != m2.flags ||
+	       m.l3 != m2.l3 || m.ip != m2.ip;
+}
+
+/*
+ * The short way for IPv4 gives what the long one gives: frames as build() makes them, with random addresses, ports,
+ * ECN field and TCP flags, some of them broken in one byte of the headers, some fragments, some with a trailer.
+ */
+static void t_short(void)
+{
+	static const unsigned char opts[6][12] = {
+		{ 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2 },	/* NOP NOP timestamps */
+		{ 8, 10, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1 },	/* timestamps NOP NOP */
+		{ 1, 1, 5, 10, 0, 0, 0, 1, 0, 0, 0, 2 },	/* SACK */
+		{ 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 },		/* NOPs, end of list */
+		{ 1, 1, 8, 10, 1, 1, 8, 10, 1, 1, 1, 1 },
+		{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	u32 i, k, bad = 0, packs = 0, short_way = 0, trailer = 0;
+
+	for (i = 0; i < 200000; i++) {
+		u32 r = rnd(), proto = r & 3 ? 6 : (r & 4 ? 17 : 1), olen = r >> 4 & 1 ? 12 : (r >> 5 & 1 ? 4 : 0);
+		u32 payload = r >> 6 & 3 ? 0 : rnd() % 70, tcpflags = r >> 8 & 3 ? 0x10 : rnd() & 0xff;
+		u32 up = r >> 14 & 1, te = r >> 15 & 1 ? 2 + rnd() % 62 : 0, v6 = r >> 10 & 15 ? 0 : 1;
+		u32 len = build(0, 0, v6, rnd() & 0xff, proto, tcpflags, payload, opts[rnd() % 6], olen);
+
+		for (k = 26; k < 38; k++)	/* addresses and ports */
+			mem[k] = rnd();
+		if (!(r >> 16 & 15))		/* a fragment */
+			mem[20 + (rnd() & 1)] |= 1 << (rnd() & 7);
+		if (!(r >> 20 & 7))		/* one header byte broken */
+			mem[14 + rnd() % 52] = rnd();
+		if (len < 60)
+			len = 60;
+		if (!(r >> 23 & 15))		/* a trailer */
+			len += rnd() % 48;
+		short_way += (rdw(12) & 0x00ffffff) == 0x00450008;
+		bad += short_differs(len, up, te, &trailer, &packs);
+	}
+	CHECK(!bad, "short and long way differ for %u frames", bad);
+	CHECK(packs > 20000 && short_way > 150000 && trailer > 100,
+	      "%u pure ACKs, %u frames the short way, %u trailers", packs, short_way, trailer);
+}
+
+/*
+ * The same at the edges, each case once: frame lengths around 94 bytes, with and without a VLAN tag, IP header lengths
+ * 5 and 6, every TCP data offset with NOPs and with timestamps in front, an IP length that says more or less than
+ * the headers, fragments, other TCP flags, both directions.
+ */
+static void t_short_edges(void)
+{
+	static const u32 lens[] = { 60, 61, 65, 66, 93, 94, 95, 96 };
+	unsigned char opt[40];
+	u32 vl, ihl, doff, o, fr, fl, up, li, dt, bad = 0, n = 0, trailer = 0, packs = 0, late = 0, cut = 0;
+
+	for (vl = 0; vl < 2; vl++)
+	for (ihl = 5; ihl < 7; ihl++)
+	for (doff = 5; doff < 16; doff++)
+	for (o = 0; o < 2; o++)
+	for (fr = 0; fr < 4; fr++)
+	for (fl = 0; fl < 2; fl++)
+	for (up = 0; up < 2; up++)
+	for (dt = 0; dt < 3; dt++)
+	for (li = 0; li < 8; li++) {
+		u32 l3 = 14 + 4 * vl, len, tot;
+
+		memset(opt, 1, sizeof(opt));
+		if (o && doff >= 8) {
+			opt[2] = 8;
+			opt[3] = 10;
+			memset(opt + 4, 0, 8);
+		}
+		len = build(0, vl, 0, 2, 6, fl ? 0x18 : 0x10, 0, opt, doff * 4 - 20);
+		mem[l3] = 0x40 | ihl;
+		tot = 20 + doff * 4 + 4 * dt - 4;	/* the IP length: 4 short, right, 4 over */
+		mem[l3 + 2] = tot >> 8;
+		mem[l3 + 3] = tot & 0xff;
+		if (fr)				/* DF, MF, an offset */
+			mem[l3 + 6 + (fr == 3)] |= fr == 1 ? 0x40 : fr == 2 ? 0x20 : 1;
+		cut += lens[li] < len;		/* also frames that end inside the headers they announce */
+		n++;
+		late += (!vl && ihl == 5 && lens[li] > 94);
+		bad += short_differs(lens[li], up, 0, &trailer, &packs);
+	}
+	CHECK(!bad, "short and long way differ for %u of %u frames at the edges", bad, n);
+	CHECK(n > 5000 && packs > 100 && trailer > 20 && trailer < late && cut > 1000,
+	      "%u frames, %u pure ACKs, %u trailers of %u, %u cut short", n, packs, trailer, late, cut);
+}
+
+/*
+ * A frame that ends inside the TCP header it announces: 60 to 65 bytes with a header of 32 bytes (NOP, NOP,
+ * timestamp), a pure ACK by its IP length. The short way leaves these to the long one.
+ */
+static void t_short_cut(void)
+{
+	unsigned char opt[12] = { 1, 1, 8, 10 };
+	u32 len, up, trailer = 0, packs = 0;
+
+	for (len = 60; len <= 66; len++)
+	for (up = 0; up < 2; up++) {
+		u32 full = build(0, 0, 0, 2, 6, 0x10, 0, opt, 12);
+
+		CHECK(full == 66, "the pure ACK with a timestamp has %u bytes", full);
+		memset(mem + len, 0x5a, 66 - len);	/* what lies behind the frame is not the frame */
+		CHECK(!short_differs(len, up, 0, &trailer, &packs), "short and long way differ at %u of 66 bytes", len);
+	}
+	CHECK(packs == 2 && !trailer, "%u pure ACKs (only the whole frames), %u trailers", packs, trailer);
+}
+
 static void t_ce(void)
 {
 	u32 tos, len, l3 = 14;
@@ -1582,6 +1739,9 @@ int main(void)
 		t_hold_pays(F_HOSTS | F_OVLD_DROP);
 		t_fields();
 		t_parse();
+		t_short();
+		t_short_edges();
+		t_short_cut();
 		t_ce();
 		t_pacer(100, 1000);
 		t_pacer(1000, 1000);

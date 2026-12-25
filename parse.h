@@ -156,6 +156,54 @@ static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u
 }
 
 /*
+ * classify_l3() for IPv4 without a VLAN tag and without IP options, which nearly all frames are. The fields lie at
+ * fixed places then and come out of whole words, without the bookkeeping of fw(). A frame longer than a TCP/IP header
+ * with all its options is not looked at as a pure ACK (classify_l3() goes by the IP length alone, which only differs
+ * for a frame with a trailer). TCP options other than none or NOP, NOP, timestamps go the long way. The unit tests
+ * compare both ways. Only for frames of 60 bytes and more: the fields up to the TCP flags are inside the frame then.
+ */
+static inline __attribute__((always_inline)) void classify_v4(struct frame *f, u32 w3, u32 dir_up, u32 tops_entry,
+							       struct meta *m)
+{
+	u32 b = f->base, w5 = rdw(b + 20), w6 = rdw(b + 24), w7 = rdw(b + 28), w8 = rdw(b + 32);
+	u32 sa = __builtin_bswap32(w6 >> 16 | w7 << 16), da = __builtin_bswap32(w7 >> 16 | w8 << 16);
+	u32 hk = dir_up ? sa : da, proto = 0, ports = 0, n, w4, w10, w11, tot, doff;
+
+	m->ip = 4;
+	m->l3 = 14;
+	m->flags = (w3 >> 24) & PF_ECN;
+	if (dir_up && tops_entry)
+		hk = 0x80000000u | tops_entry;
+	m->host = mix(hk) % AQM_NHOST;
+	if (!(w5 & 0xff3f)) {			/* not a fragment */
+		proto = w5 >> 24;
+		if (proto == 6 || proto == 17)	/* source port << 16 | destination port */
+			ports = __builtin_bswap32(w8 >> 16 | rdw(b + 36) << 16);
+	}
+	n = mix(sa ^ mix(da ^ proto) ^ ports);
+	m->flow = n % AQM_NFLOW;
+	m->sig = (n >> 16) ^ n;
+	if (proto != 6 || f->len > 14 + 20 + 60)
+		return;
+	w4 = fw(f, 4);
+	tot = (w4 & 0xff) << 8 | (w4 >> 8 & 0xff);
+	w11 = rdw(b + 44);
+	doff = (w11 >> 20 & 0xf) * 4;
+	if (doff < 20 || tot != 20 + doff || w11 >> 24 != 0x10)
+		return;
+	/* options other than a timestamp, or a timestamp that the frame does not hold: the long way decides */
+	if (doff != 20 && (doff != 32 || f->len < 66 || rdw(b + 52) >> 16 != 0x0101 ||
+			   (rdw(b + 56) & 0xffff) != 0x0a08)) {
+		m->flags = 0;
+		classify_l3(f, 0x0800, 14, dir_up, tops_entry, m);
+		return;
+	}
+	w10 = rdw(b + 40);
+	m->flags |= PF_PACK;
+	m->ack = __builtin_bswap32(w10 >> 16 | w11 << 16);
+}
+
+/*
  * dir_up: the frame goes to the WAN (host = source address), else from it (host = destination). tops_entry: the
  * device stamped into the PPE entry by the kernel (1..63, 0 = none), used for IPv4 upload whose source is the WAN
  * address after NAT. foe: the FOE hash from RX w3.
@@ -176,7 +224,9 @@ static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe
 		off += 4;
 		et = fbe16(f, off);
 	}
-	if (!n)
+	if (!n && f->len >= 60 && (fw(f, 3) & 0x00ffffff) == 0x00450008)
+		classify_v4(f, fw(f, 3), dir_up, tops_entry, m);
+	else if (!n)
 		classify_l3(f, et, 14, dir_up, tops_entry, m);
 	else
 		classify_l3(f, et, off + 2, dir_up, tops_entry, m);
