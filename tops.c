@@ -743,7 +743,8 @@ static void rx_core(u32 c, u32 *wl)
 
 					/*
 					 * DRAM mode: the copy of the head runs while the slot gets its next buffer, and
-					 * head_get() waits for what is left of it
+					 * head_get() waits for what is left of it. SRAM mode: no copy to wait for,
+					 * and the slot gets its buffer behind classify(), see there
 					 */
 					if (pl->dram)
 						hp_start(PKT(id), f.base, HDRLEN);
@@ -775,7 +776,8 @@ static void rx_core(u32 c, u32 *wl)
 						wrp(RXINFO(id) + 16, w7);
 					}
 					rxid[k][next[k]] = nid;
-					post_rx(d, PKT(nid));
+					if (pl->dram)
+						post_rx(d, PKT(nid));
 					if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
 						hperr++;		/* the head did not arrive: frame dropped */
 						freel[nf++] = id;
@@ -833,6 +835,12 @@ static void rx_core(u32 c, u32 *wl)
 						frames++;
 						bytes += len;
 					}
+					/*
+					 * SRAM mode: only now. Measured: posted in front of classify(), a 1514-byte
+					 * frame costs about 100 cycles more
+					 */
+					if (!pl->dram)
+						post_rx(RXRING(2 * c + k) + next[k] * 32, PKT(rxid[k][next[k]]));
 				}
 				next[k] = (next[k] + 1) & (rxn - 1);
 				seq[k] += NRX;
