@@ -237,6 +237,10 @@ static inline u32 ret_to(void)
 #define S_RX_TORN	27	/* 27: descriptors whose words 4-7 came after word 1, 28: or not at all (rx_words_late()) */
 #define S_TX_SHIELDS	0	/* STATS(4), written by stats(): frames sent by tx_shield() */
 #define S_TX_STAG	1	/* "SHLD": this version counts them */
+#define S_TX_DIRECT	2	/* test: CFG->direct, without the ports after a tx_recover() */
+#define S_TX_DIRUP	3	/* test, since command 0x1e: upload frames posted to go past QDMA, 4: download frames */
+#define S_TX_STILL	5	/* test: longest time without a finished frame while some were in the ring, in cycles */
+#define S_TX_DTAG	6	/* test: "DRCT" */
 #define S_TX_TURNLOST	8	/* how often the order of the RX rings was lost since the start, see turn_check() */
 #define S_RX_TAG	29	/* "TORN": this version counts them; the host reads the three words from STATS */
 #define S_RX_SHORT	30	/* frames that were padded */
@@ -273,8 +277,10 @@ struct shcfg {
 	u32 shield;		/* command 0x1d: shorter frames get a tx_shield() when they need one; 0: none */
 	u32 done;		/* command 0x27: the host's page (DDONE), 0: none */
 	u32 sta_us;		/* command 0x28: so much may wait in the Wi-Fi chip for a station, in us (sta_target()), 0: only count */
+	u32 direct;		/* test, command 0x1e: 15:0: final ports whose frames do not go through QDMA; 16: DIR_BARE */
 };
 #define CFG		((volatile struct shcfg *)C_CFG)
+#define DIR_BARE	(1u << 16)	/* test: words 5-7 of a frame without its own are 0, no tx_shield() */
 
 /* DTCM layout: words 0-127 for results/statistics (read by the host with debugfs mem), aqm state from 0x400 */
 #define OUTW		((volatile u32 *)DTCM)
@@ -1420,6 +1426,7 @@ struct mstate {
 	u32 shields;
 	u32 hold;		/* ms a rate given while running holds, up to HOLD_MAX, 0: for good */
 	u32 rate_stay[2], hold_left[2];	/* upload, download: the rate to go back to, and in how many ms (0: it stays) */
+	u32 dir[2], still, still_t0;	/* test: S_TX_DIRUP, S_TX_STILL; since when nothing was finished */
 };
 /* read by the host (debugfs mem 0x300000 words 126/127): heartbeat about every millisecond, TX recoveries */
 #define HB_WORD		126
@@ -1443,6 +1450,7 @@ static void defaults(void)
 	CFG->shield = 1024;
 	CFG->done = 0;
 	CFG->sta_us = 0;
+	CFG->direct = 0;
 	CFG->chunk[0] = CFG->chunk[1] = 0;
 	CFG->overhead = 24;
 	for (k = 0; k < 16; k++)
@@ -1706,6 +1714,8 @@ static u32 start(void)
 	m->rh[0] = m->rh[1] = 0;
 	m->tx_info[0] = m->tx_info[1] = m->tx_info[2] = 0;
 	m->tx_own = m->shields = 0;
+	m->dir[0] = m->dir[1] = m->still = 0;
+	m->still_t0 = ccount();
 	m->sent = m->reclaimed = m->ringfull = m->loops = 0;
 	m->injected = 0;
 	m->recov = m->lost = m->failed = 0;
@@ -1756,7 +1766,7 @@ static void tx_pass(void)
 {
 	struct mstate *m = MS;
 	u32 d, got = 0, ret = 0, info = CFG->info_ports, wm = CFG->w4_copy & ~0x800fff00u, o = 0;
-	u32 shield = CFG->shield;
+	u32 direct = CFG->direct, shield = direct & DIR_BARE ? 0 : CFG->shield, past;
 
 	m->loops++;
 	for (d = 0; d < 2; d++) {
@@ -1787,8 +1797,10 @@ static void tx_pass(void)
 			}
 			m->tx_own = own;
 			td = TXRING + m->ctx * 32;
+			past = direct >> (tx & 0xf) & 1;
+			m->dir[d] += past;
 			wrp(td, PKT(id));
-			wrp(td + 8, 5u << 24);			/* TPORT 5: CDM6 -> QDMA */
+			wrp(td + 8, past ? 0 : 5u << 24);	/* TPORT 5: CDM6 -> QDMA, 0: to the port in word 4 */
 			wrp(td + 12, ((tx >> 4) & 0xf) << 8);	/* QID */
 			if (own) {
 				/*
@@ -1811,9 +1823,10 @@ static void tx_pass(void)
 				 */
 				wrp(td + 16, (tx & 0xf) << 16);	/* final PSE port */
 			}
-			wrp(td + 20, m->tx_info[0]);
-			wrp(td + 24, m->tx_info[1]);
-			wrp(td + 28, m->tx_info[2]);
+			past = !own && (direct & DIR_BARE);
+			wrp(td + 20, past ? 0 : m->tx_info[0]);
+			wrp(td + 24, past ? 0 : m->tx_info[1]);
+			wrp(td + 28, past ? 0 : m->tx_info[2]);
 			memw();
 			wrp(td + 4, D_LEN(w0 >> 16) | D_LS0);
 			m->txid[m->ctx] = id;
@@ -1832,6 +1845,7 @@ static void tx_pass(void)
 		wr(TX_CTX, m->ctx);
 		m->sent += got;
 	}
+	d = m->done;
 	while (m->done != m->ctx && (rdp(TXRING + m->done * 32 + 4) & D_DDONE)) {
 		u32 id = m->txid[m->done];
 
@@ -1847,6 +1861,11 @@ static void tx_pass(void)
 		m->done = (m->done + 1) % TXN;
 		m->reclaimed++;
 	}
+	/* a frame that went into an empty ring waits since the pass before at most */
+	if (m->done != d || m->done == m->ctx)
+		m->still_t0 = ccount();
+	else if (ccount() - m->still_t0 > m->still)
+		m->still = ccount() - m->still_t0;
 	if (ret) {
 		memw();
 		wr(RET_H(0, 0), m->rh[0]);
@@ -1864,6 +1883,7 @@ static void tx_recover(void)
 	struct mstate *m = MS;
 	u32 i, k, t0;
 
+	CFG->direct &= DIR_BARE;	/* test: a port that takes nothing may have stopped the TDMA: through QDMA again */
 	OUTW[83] = rd(GLO_CFG);
 	OUTW[84] = rd(INT_STA);
 	OUTW[85] = rd(TX_DTX);
@@ -1927,7 +1947,7 @@ static void tx_recover(void)
 	memw();
 	m->recov++;
 	m->last_dtx = 0;
-	m->stall_t0 = ccount();
+	m->stall_t0 = m->still_t0 = ccount();
 	OUTW[RECOV_WORD] = m->recov;
 }
 
@@ -2199,6 +2219,11 @@ static void stats(void)
 	OUTW[86] = m->failed;
 	wr(STATS(4) + 4 * S_TX_SHIELDS, m->shields);
 	wr(STATS(4) + 4 * S_TX_STAG, 0x444c4853);
+	wr(STATS(4) + 4 * S_TX_DIRECT, CFG->direct);
+	wr(STATS(4) + 4 * S_TX_DIRUP, m->dir[0]);
+	wr(STATS(4) + 4 * S_TX_DIRUP + 4, m->dir[1]);
+	wr(STATS(4) + 4 * S_TX_STILL, m->still);
+	wr(STATS(4) + 4 * S_TX_DTAG, 0x54435244);
 	OUTW[87] = OUTW[HB_WORD];	/* the heartbeat (ms) when these counters were taken */
 	/* the NPU watchdogs: mode and counter of the management core (104/105) and cluster cores 0-3 (106-113) */
 	for (k = 0; k < 5; k++) {
@@ -2272,6 +2297,10 @@ static u32 command(u32 cmd, u32 arg)
 			return 0x12;
 		CFG->sta_us = arg;
 		return CFG->done ? 0 : 0x13;
+	case 0x1e:
+		CFG->direct = arg & 0x1ffff;
+		MS->dir[0] = MS->dir[1] = MS->still = 0;
+		return 0;
 	case 0x20: return start();
 	case 0x21: return stop();
 	case 0x22: stats(); return 0;
