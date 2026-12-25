@@ -651,7 +651,7 @@ static void rx_core(u32 c, u32 *wl)
 				ordered = order;
 			}
 			for (n = 0; n < 16; n++) {
-				u32 d, w1, w2, w3, buf, len, least, dest, dir, e, byp;
+				u32 d, w1, w2, w3, w4 = 0, w7, len, least, dest, dir, e, byp;
 				struct frame f;
 				struct meta m;
 
@@ -678,7 +678,8 @@ static void rx_core(u32 c, u32 *wl)
 				}
 				late = 0;
 				memw();
-				if (rdp(d + 28) & D_DDONE) {
+				w7 = rdp(d + 28);
+				if (w7 & D_DDONE) {
 					if (miss)
 						miss--;
 				} else if (miss < TORN_OFF) {
@@ -689,12 +690,12 @@ static void rx_core(u32 c, u32 *wl)
 						miss++;
 					else if (miss)
 						miss--;
+					w7 = rdp(d + 28);
 				}
-				buf = rdp(d);
 				len = D_GETLEN(w1);
 				w2 = rdp(d + 8);
 				w3 = rdp(d + 12);
-				id = rxid[k][next[k]];
+				id = rxid[k][next[k]];	/* its buffer is PKT(id), as posted */
 				dest = (w2 >> 8) & 0xf;
 				/*
 				 * direction: to the WAN port = upload; from it (RX w4 19:16 = ingress PSE port,
@@ -706,23 +707,25 @@ static void rx_core(u32 c, u32 *wl)
 				f.len = len;
 				f.have = 0;
 				least = dest == 1 ? 64 : 60;	/* GDM1: with the tag of 4 bytes the switch takes out */
-				byp = dest != wan && ((rdp(d + 16) >> 16) & 0xf) != wan;
+				/* word 4 only where it is used: not for a frame to the WAN that takes no info back */
+				if (dest != wan || (info & (1u << dest)))
+					w4 = rdp(d + 16);
 				if (!(w1 & D_LS0) || len > BUFSZ || len < 14) {
 					big++;
-					post_rx(d, buf);		/* the same buffer again: frame dropped */
+					post_rx(d, PKT(id));		/* the same buffer again: frame dropped */
 				} else if (qh[dir] - qt[dir] >= QN - 1 && (qt[dir] = rd(RXQ_T(c, dir)),
 						qh[dir] - qt[dir] >= QN - 1)) {
 					qfull++;
-					post_rx(d, buf);
+					post_rx(d, PKT(id));
 				} else if (!nf) {
 					nofree++;
-					post_rx(d, buf);
+					post_rx(d, PKT(id));
 				} else if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
 					hperr++;		/* the head did not arrive: frame dropped */
-					post_rx(d, buf);
+					post_rx(d, PKT(id));
 				} else if (len < least && frame_pad(id, &f, least)) {
 					hperr++;
-					post_rx(d, buf);
+					post_rx(d, PKT(id));
 				} else {
 					{
 						/*
@@ -741,9 +744,19 @@ static void rx_core(u32 c, u32 *wl)
 						nonip++;
 					if (m.flags & PF_PACK)
 						pack++;
+					/*
+					 * no done flag (rx_words_late() gave up, or nobody waits any more): words 4
+					 * to 7 may still be on their way. They are taken as late as ever and in their
+					 * order, and the way of the frame goes by the word 4 that its info gets.
+					 */
+					if (!(w7 & D_DDONE) && (dest != wan || (info & (1u << dest))))
+						w4 = rdp(d + 16);
+					byp = dest != wan && ((w4 >> 16) & 0xf) != wan;
 					if (info & (1u << dest)) {
-						u32 w4 = rdp(d + 16), w5 = rdp(d + 20), w6 = rdp(d + 24), w7 = rdp(d + 28);
+						u32 w5 = rdp(d + 20), w6 = rdp(d + 24);
 
+						if (!(w7 & D_DDONE))
+							w7 = rdp(d + 28);
 						wrp(RXINFO(id), w2);
 						wrp(RXINFO(id) + 4, w4);
 						wrp(RXINFO(id) + 8, w5);
