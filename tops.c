@@ -442,7 +442,8 @@ static inline void post_rx(u32 d, u32 buf)
 /*
  * The TDMA sets a done flag in RX words 1, 4 and 7. Word 1 says that the frame is there; the second half of the
  * descriptor, with the PSE info that goes back in TX words 4-7, may be written after it. Wait for word 7 as well, 2 us
- * at most. 1: it did not come. After TORN_OFF of these this is not how the hardware works, and nobody waits any more.
+ * at most. 1: it did not come. With TORN_OFF more of these than frames that had the flag, this is not how the hardware
+ * works, and nobody waits until one has it again.
  */
 #define TORN_WAIT	(2u * MHZ)
 #define TORN_OFF	64u
@@ -564,6 +565,7 @@ static inline void rx_publish(u32 c, const u32 *qh, u32 num)
 static void rx_core(u32 c, u32 *wl)
 {
 	u32 torn[2] = { 0, 0 };		/* RX words 4-7 that came late, and that did not come */
+	u32 miss = 0;			/* of those that did not come, how many more than frames that had them */
 	struct pool *pl = POOL;
 	u16 *freel = FREEL, rxid[2][RXN];	/* rxid: the id posted in each slot of the two rings */
 	u32 st = STATS(c), nf = 0, next[2] = { 0, 0 }, rt[4] = { 0, 0, 0, 0 }, qh[2] = { 0, 0 };
@@ -651,8 +653,18 @@ static void rx_core(u32 c, u32 *wl)
 				}
 				late = 0;
 				memw();
-				if (torn[1] < TORN_OFF && !(rdp(d + 28) & D_DDONE))
-					torn[rx_words_late(d)]++;
+				if (rdp(d + 28) & D_DDONE) {
+					if (miss)
+						miss--;
+				} else if (miss < TORN_OFF) {
+					u32 never = rx_words_late(d);
+
+					torn[never]++;
+					if (never)
+						miss++;
+					else if (miss)
+						miss--;
+				}
 				buf = rdp(d);
 				len = D_GETLEN(w1);
 				w2 = rdp(d + 8);
