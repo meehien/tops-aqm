@@ -144,7 +144,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
 | 0x1c | DRAM chunk: page aligned address below 4 GiB \| index 0 or 1, address 0 removes it |
 | 0x1d | frames for info ports shorter than this (bytes) get a dropped frame in front when they need one, also while running; 0 = never (default 1024) |
 | 0x20 | start: TDMA set-up, a few frames of its own to find the ring that is next (reply 0x400 if one is lost), cores run, then TOPS LIVE to the host |
-| 0x21 | stop: drain port 10, send what is queued, TDMA off |
+| 0x21 | stop: drain port 10, send what is queued, TDMA off (reply 0x4000: a core was not done in time, frames were dropped) |
 | 0x22 | statistics into the management core's DTCM (words 0-127, listed in tops.c) |
 | 0x23 | test: inject frames to port 10 (closed loop) |
 | 0x24 | test: post one faulty TX descriptor |

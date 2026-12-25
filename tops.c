@@ -1065,8 +1065,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			}
 		}
 	}
-	/* stop: everything still queued goes out unpaced, then the management core sends it */
-	for (;;) {
+	/* stop: everything still queued goes out unpaced, then the management core sends it, for as long as it does */
+	while (rd(C_STOP) == 2) {
 		u32 id, e;
 
 		wdt_kick(core, wl);
@@ -1741,7 +1741,7 @@ static u32 tx_fault(void)
 static u32 stop(void)
 {
 	struct mstate *m = MS;
-	u32 t0, tq, oq, err;
+	u32 t0, tq, oq, err, slow;
 
 	if (!m->running)
 		return 0x10;
@@ -1773,11 +1773,17 @@ static u32 stop(void)
 	       ccount() - t0 < 100000u * MHZ)
 		tx_pass();
 	err = tdma_stop();
-	wr(C_GO, 0);
+	/* a scheduler that still has frames drops them at C_STOP 3; it must be done before the next start clears the rings */
+	slow = rd(C_READY(0)) != 2 || rd(C_READY(1)) != 2 || rd(C_READY(2)) != 2 || rd(C_READY(3)) != 2;
 	wr(C_STOP, 3);
 	memw();
+	t0 = ccount();
+	while ((rd(C_READY(2)) != 2 || rd(C_READY(3)) != 2) && ccount() - t0 < 1000u * MHZ)
+		;
+	wr(C_GO, 0);
+	memw();
 	m->running = 0;
-	return err | (m->done != m->ctx ? 0x1000 : 0);
+	return err | (m->done != m->ctx ? 0x1000 : 0) | (slow ? 0x4000 : 0);
 }
 
 /*
