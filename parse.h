@@ -141,7 +141,7 @@ static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u
 				o++;
 				continue;
 			}
-			if (k == 8 && fb(f, o + 1) == 10) {
+			if (k == 8 && o + 10 <= l4 + doff && fb(f, o + 1) == 10) {
 				o += 10;
 				continue;
 			}

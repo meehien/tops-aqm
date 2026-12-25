@@ -553,6 +553,15 @@ static void t_parse(void)
 	len = build(0, 0, 0, 0, 6, 0x18, 0, ts, 12);
 	parse_one(0, len, 1, 0, &m);
 	CHECK(!(m.flags & PF_PACK), "PSH|ACK is not filterable");
+	/* timestamps that do not fit into the header: never filterable, whatever stands behind the frame */
+	for (i = 0; i < 8; i++) {
+		static const unsigned char cut[2][4] = { { 1, 1, 1, 8 }, { 8, 10, 0, 0 } };
+
+		len = build(0, 0, i & 1, 0, 6, 0x10, 0, cut[i >> 1 & 1], 4);
+		mem[len] = i & 4 ? 10 : 0;
+		parse_one(0, len, 1, 0, &m);
+		CHECK(!(m.flags & PF_PACK), "cut timestamps %u: flags %x", i, m.flags);
+	}
 	/* a short frame gets zeros up to 60 or 64 bytes, and nothing else changes */
 	for (len = 14; len < 60; len++) {
 		struct frame f = { 1024, len, 0, { 0 } };
