@@ -825,6 +825,8 @@ static void rx_core(u32 c, u32 *wl)
 	wr(st + 4 * S_RX_HPERR, hperr);
 	wr(st + 4 * S_RX_STALE, stale);
 	wr(st + 4 * S_RX_STALEFIX, stalefix);
+	wr(st + 4 * S_RX_TORN, torn[0]);
+	wr(st + 4 * (S_RX_TORN + 1), torn[1]);
 	wr(st + 4 * S_RX_SHORT, shrt);
 	/*
 	 * Stopped: report it, then keep the rings moving until the management core has turned the TDMA off (C_GO 0),
