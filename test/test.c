@@ -796,6 +796,55 @@ static void t_pacer(u32 kbps, u32 step)
 	      "pacer %u kbit/s, every %u cycles: %u frames in 1 s, want %.1f", kbps, step, frames, want);
 }
 
+/*
+ * pacer_rate(): the rate changes every ms, up and down. What went out is the sum of what each ms allowed, give or take
+ * the burst: no change may cost a pause or give frames away.
+ */
+static void t_pacer_rate(u32 lo, u32 hi)
+{
+	struct pacer p;
+	u32 now = 0xfff00000u, ms, end, most;
+	double want = 0, sent = 0;
+
+	pacer_init(&p, hi, now);
+	most = p.burst >> 16;
+	for (ms = 0; ms < 1000; ms++) {
+		u32 r = ms & 1 ? lo : hi;
+
+		pacer_rate(&p, r);
+		CHECK(p.rate == r && p.tokens <= p.burst, "pacer_rate %u: %d tokens, burst %d", r, p.tokens, p.burst);
+		want += r / 8.0;
+		for (end = now + 800000; now != end; now += 1000) {
+			pacer_tick(&p, now + 1000);
+			while (pacer_may_send(&p)) {
+				pacer_sent(&p, 1538);
+				sent += 1538;
+			}
+		}
+	}
+	CHECK(sent >= want - 1538 && sent <= want + most + 1538, "pacer %u/%u kbit/s: %.0f bytes in 1 s, want %.0f",
+	      lo, hi, sent, want);
+	/* a full bucket of a high rate does not become a burst at a low one, and a debt is not forgiven */
+	pacer_rate(&p, hi);
+	pacer_tick(&p, now += 8000000);
+	pacer_rate(&p, lo);
+	CHECK(p.tokens <= p.burst, "pacer %u to %u kbit/s: %d tokens, burst %d", hi, lo, p.tokens, p.burst);
+	pacer_sent(&p, 9000);
+	most = p.tokens;
+	pacer_rate(&p, hi);
+	CHECK((s32)most < 0 && p.tokens == (s32)most, "pacer: a debt of %d became %d", (s32)most, p.tokens);
+	/* no pacing and back */
+	pacer_rate(&p, 0);
+	pacer_tick(&p, now += 1000);
+	CHECK(pacer_may_send(&p), "pacer: rate 0 does not send");
+	pacer_rate(&p, lo);
+	CHECK(p.last == now && !p.tokens && !p.acc, "pacer: back from rate 0 with %d old tokens", p.tokens);
+	pacer_tick(&p, now += 8000000);
+	pacer_rate(&p, 0);
+	pacer_rate(&p, lo);
+	CHECK(!p.tokens, "pacer: a full bucket from before rate 0, %d tokens", p.tokens);
+}
+
 int main(void)
 {
 	for (slots = 0; slots < 2; slots++) {
@@ -834,6 +883,10 @@ int main(void)
 		t_pacer(10000000, 1000);
 		t_pacer(1000000, 19000);	/* a slow round: two frames at 1 Gbit/s are 19687 cycles */
 		t_pacer(5000000, 7000);
+		t_pacer_rate(20000, 50000);
+		t_pacer_rate(300000, 900000);
+		t_pacer_rate(1000000, 10000000);
+		t_pacer_rate(50, 5000);		/* below 98 kbit/s rq is 0 */
 		t_pacer(10000000, 7000);
 	}
 	printf("%d checks, %d failed\n", checks, fails);

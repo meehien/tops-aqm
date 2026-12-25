@@ -151,12 +151,13 @@ u32 aqm_flush_one(struct aqm *q);
  * chunks for which no product leaves 32 bits (chunk * rq < 2^30, chunk * rem < 2^31), and only until the bucket is
  * full, so a long idle gap costs at most a few hundred chunks. The bucket holds PACER_US of the rate, and at least two
  * frames of 1538 bytes on the wire: time beyond a full bucket is lost, and at 10 Gbit/s two frames are only 1970
- * cycles, less than a scheduler round that takes in a few frames. It has to stay below 2^14 bytes (2^30 tokens), so
- * that a full bucket plus one chunk fits in an s32; 10 us at 10 Gbit/s are 12500 bytes.
+ * cycles, less than a scheduler round that takes in a few frames. A full bucket plus one chunk (2^30 tokens and a few)
+ * has to fit in an s32; 10 us at 10 Gbit/s are 12500 bytes.
  */
 #define PACER_US	10u
 #define PACER_MIN	(2u * 1538u)
-#define PACER_MAX	16383u
+#define PACER_MAX	16381u
+#define RATE_MAX	10000000u	/* kbit/s */
 
 struct pacer {
 	u32 rate;	/* kbit/s, 0 = no pacing */
@@ -165,14 +166,20 @@ struct pacer {
 	u32 last;
 };
 
-static inline void pacer_init(struct pacer *p, u32 rate_kbps, u32 now)
+/*
+ * A new rate, also while frames flow. What is in the bucket stays, a debt too: with an empty one every change would
+ * cost a short pause. acc counts parts of a token, whatever the rate. Without pacing nobody keeps the bucket: from and
+ * to rate 0 it starts empty.
+ */
+static inline void pacer_rate(struct pacer *p, u32 rate_kbps)
 {
 	u32 burst = rate_kbps / 8000u * PACER_US;	/* bytes */
 
+	if (!p->rate || !rate_kbps)
+		p->tokens = p->acc = 0;
 	p->rate = rate_kbps;
-	p->rq = (rate_kbps * 256u) / 25000u;	/* rate_kbps <= 10^7: the product stays below 2^32 */
+	p->rq = (rate_kbps * 256u) / 25000u;	/* rate_kbps <= RATE_MAX: the product stays below 2^32 */
 	p->rem = (rate_kbps * 256u) % 25000u;
-	p->acc = 0;
 	p->chunk = 85899;			/* 85899 * 24999 < 2^31 */
 	if (p->rq && 0x40000000u / p->rq < p->chunk)
 		p->chunk = 0x40000000u / p->rq;
@@ -181,8 +188,15 @@ static inline void pacer_init(struct pacer *p, u32 rate_kbps, u32 now)
 	if (burst > PACER_MAX)
 		burst = PACER_MAX;
 	p->burst = (s32)(burst << 16);
-	p->tokens = 0;
+	if (p->tokens > p->burst)
+		p->tokens = p->burst;
+}
+
+static inline void pacer_init(struct pacer *p, u32 rate_kbps, u32 now)
+{
+	p->rate = 0;
 	p->last = now;
+	pacer_rate(p, rate_kbps);
 }
 
 static inline void pacer_tick(struct pacer *p, u32 now)

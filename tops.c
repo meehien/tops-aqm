@@ -912,6 +912,27 @@ static inline u32 came_first(u32 a, u32 b)
 	return (s32)((b >> E_SEQ << E_SEQ) - (a >> E_SEQ << E_SEQ)) < 0;
 }
 
+/*
+ * The queue holds at most the pool (cap frames), which with pacing is cap * 1538 * 8 bits / rate of time. CoDel's
+ * target and the L4S step are kept at a quarter of that, because otherwise the buffer limit drops first and CoDel
+ * never acts (measured on an R4 Pro: 6.7 % overflow drops, 0 CoDel drops)
+ */
+static void sched_target(struct aqm_cfg *ac, u32 rate)
+{
+	u32 tgt = CFG->target_us, l4s = CFG->l4s_us, mbps = rate / 1000;
+
+	if (mbps) {
+		u32 buf_us = (CFG->cap * 12304u) / mbps;
+
+		if (tgt > buf_us / 4)
+			tgt = buf_us / 4;
+		if (l4s > buf_us / 4)
+			l4s = buf_us / 4;
+	}
+	ac->target = tgt * MHZ;
+	ac->l4s_step = l4s * MHZ;
+}
+
 /* scheduler core: d = 0 upload, 1 download */
 static void sched_core(u32 core, u32 d, u32 *wl)
 {
@@ -924,27 +945,9 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	struct pacer pc;
 	u8 qids[16];
 
-	for (k = 0; k < 16; k++)		/* the configuration changes only while the cores are stopped */
+	for (k = 0; k < 16; k++)		/* these change only while the cores are stopped */
 		qids[k] = CFG->qid[k];
-	{
-		/*
-		 * the queue holds at most the pool (cap frames), which with pacing is cap * 1538 * 8 bits / rate of
-		 * time. CoDel's target and the L4S step are kept at a quarter of that, because otherwise the buffer limit
-		 * drops first and CoDel never acts (measured on an R4 Pro: 6.7 % overflow drops, 0 CoDel drops)
-		 */
-		u32 tgt = CFG->target_us, l4s = CFG->l4s_us, mbps = rate / 1000;
-
-		if (mbps) {
-			u32 buf_us = (CFG->cap * 12304u) / mbps;
-
-			if (tgt > buf_us / 4)
-				tgt = buf_us / 4;
-			if (l4s > buf_us / 4)
-				l4s = buf_us / 4;
-		}
-		ac->target = tgt * MHZ;
-		ac->l4s_step = l4s * MHZ;
-	}
+	sched_target(ac, rate);
 	ac->interval = CFG->interval_us * MHZ;
 	ac->feat = CFG->feat;
 	if (!d && (CFG->feat & F_DROP_UP))	/* upload marks never reach the sender: drop instead (aqm.h) */
@@ -960,6 +963,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		aqm_pool(q, (void *)DREC, 4, DNID);
 	for (k = 0; k <= S_SC_LOOPS; k++)
 		wr(st + 4 * k, 0);
+	wr(st + 4 * S_SC_RATE, rate);
 	pacer_init(&pc, rate, ccount());
 	wr(C_BACKLOG(d), 0);
 	while (rd(C_STOP) < 2) {
@@ -1075,8 +1079,13 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		}
 		wr(C_BACKLOG(d), q->st.backlog);
 		if (!(loops & 1023)) {
-			u32 *s = (u32 *)&q->st, ep = rd(C_EPOCH);
+			u32 *s = (u32 *)&q->st, ep = rd(C_EPOCH), r = d ? CFG->rate_down : CFG->rate_up;
 
+			if (r != rate) {	/* commands 0x11 and 0x12 while running */
+				rate = r;
+				pacer_rate(&pc, rate);
+				sched_target(ac, rate);
+			}
 			for (k = 0; k < 12; k++)
 				wr(st + 4 * k, s[k]);
 			wr(st + 4 * S_SC_PACEWAIT, pacewait);
@@ -2010,8 +2019,10 @@ static void stats(void)
 
 static u32 command(u32 cmd, u32 arg)
 {
-	if (cmd >= 0x10 && cmd <= 0x1c && MS->running)
-		return 0x10;		/* configuration only while stopped */
+	if (cmd >= 0x10 && cmd <= 0x1c && cmd != 0x11 && cmd != 0x12 && MS->running)
+		return 0x10;		/* configuration only while stopped, except for the rates */
+	if ((cmd == 0x11 || cmd == 0x12) && arg > RATE_MAX)
+		return 0x12;
 	switch (cmd) {
 	case 0x10: CFG->wan_port = arg & 0xf; return 0;
 	case 0x11: CFG->rate_up = arg; return 0;

@@ -135,7 +135,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
 | cmd | argument |
 |---|---|
 | 0x10 | WAN PSE port |
-| 0x11 / 0x12 | upload / download rate in kbps (0 = no pacing) |
+| 0x11 / 0x12 | upload / download rate in kbps, at most 10000000 (0 = no pacing), also while running. The scheduler takes it over when it next writes its counters, word 15 of them is the rate in use |
 | 0x13 / 0x14 | CoDel target / interval in us (default 5000 / 100000, the target is lowered as above) |
 | 0x15 | L4S step in us (default 1000) |
 | 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness, 32 drop instead of mark on upload (default 31) |
