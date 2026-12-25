@@ -1249,6 +1249,8 @@ struct mstate {
 	u32 tx_info[3];		/* TX words 5-7 of the last frame for an info port, see tx_pass() */
 	u32 tx_own;		/* the last frame in the ring was one for an info port */
 	u32 shields;
+	u32 hold;		/* ms a rate given while running holds, up to HOLD_MAX, 0: for good */
+	u32 rate_stay[2], hold_left[2];	/* upload, download: the rate to go back to, and in how many ms (0: it stays) */
 };
 /* read by the host (debugfs mem 0x300000 words 126/127): heartbeat about every millisecond, TX recoveries */
 #define HB_WORD		126
@@ -1806,6 +1808,32 @@ static u32 tx_fault(void)
 	return 0;
 }
 
+static void rate_use(u32 d, u32 rate)
+{
+	if (d)
+		CFG->rate_down = rate;
+	else
+		CFG->rate_up = rate;
+}
+
+/* ms went by: a rate given for a time runs out */
+static void rate_tick(u32 ms)
+{
+	struct mstate *m = MS;
+	u32 d;
+
+	for (d = 0; d < 2; d++) {
+		if (!m->hold_left[d])
+			continue;
+		if (m->hold_left[d] > ms) {
+			m->hold_left[d] -= ms;
+		} else {
+			m->hold_left[d] = 0;
+			rate_use(d, m->rate_stay[d]);
+		}
+	}
+}
+
 static u32 stop(void)
 {
 	struct mstate *m = MS;
@@ -1851,6 +1879,7 @@ static u32 stop(void)
 	wr(C_GO, 0);
 	memw();
 	m->running = 0;
+	rate_tick(~0u);				/* the next start begins with the rates given for good */
 	return err | (m->done != m->ctx ? 0x1000 : 0) | (slow ? 0x4000 : 0);
 }
 
@@ -2017,16 +2046,33 @@ static void stats(void)
 	memw();
 }
 
+#define HOLD_MAX	600000u		/* ms */
+
+/*
+ * A host that follows the line can give its rates for a time only (command 0x26) and has to repeat them. When it dies,
+ * or its driver hangs, the last rate would stay else, maybe one that was only a test and far too low.
+ */
+static u32 rate_command(u32 d, u32 rate)
+{
+	struct mstate *m = MS;
+
+	if (rate > RATE_MAX)
+		return 0x12;
+	m->hold_left[d] = m->running && m->hold ? m->hold + 1 : 0;	/* the ms that runs now does not count */
+	if (!m->hold_left[d])
+		m->rate_stay[d] = rate;
+	rate_use(d, rate);
+	return 0;
+}
+
 static u32 command(u32 cmd, u32 arg)
 {
 	if (cmd >= 0x10 && cmd <= 0x1c && cmd != 0x11 && cmd != 0x12 && MS->running)
 		return 0x10;		/* configuration only while stopped, except for the rates */
-	if ((cmd == 0x11 || cmd == 0x12) && arg > RATE_MAX)
-		return 0x12;
 	switch (cmd) {
 	case 0x10: CFG->wan_port = arg & 0xf; return 0;
-	case 0x11: CFG->rate_up = arg; return 0;
-	case 0x12: CFG->rate_down = arg; return 0;
+	case 0x11: return rate_command(0, arg);
+	case 0x12: return rate_command(1, arg);
 	case 0x13: CFG->target_us = arg; return 0;
 	case 0x14: CFG->interval_us = arg; return 0;
 	case 0x15: CFG->l4s_us = arg; return 0;
@@ -2049,6 +2095,11 @@ static u32 command(u32 cmd, u32 arg)
 	case 0x23: return inject(arg);
 	case 0x24: return tx_fault();
 	case 0x25: MS->hb_stopped = 1; return 0;	/* test only: stop the heartbeat */
+	case 0x26:
+		if (arg > HOLD_MAX)
+			return 0x12;
+		MS->hold = arg;
+		return 0;
 	default: return 0xffff;
 	}
 }
@@ -2061,6 +2112,9 @@ void tops_main(void)
 	OUTW[1] = prid();
 	m->running = 0;
 	m->hb_stopped = 0;
+	m->hold = 0;
+	m->rate_stay[0] = m->rate_stay[1] = 0;
+	m->hold_left[0] = m->hold_left[1] = 0;
 	wr(C_GO, 0);
 	wr(C_STOP, 0);
 	wr(C_EPOCH, 0);
@@ -2074,10 +2128,8 @@ void tops_main(void)
 	OUTW[HB_WORD] = 0;
 	OUTW[RECOV_WORD] = 0;
 	for (;;) {
-		if (ccount() - m->hb_t0 > 1000u * MHZ && !m->hb_stopped) {
-			m->hb_t0 = ccount();
-			OUTW[HB_WORD]++;
-		}
+		u32 dt;
+
 		if (!m->hb_stopped)
 			wdt_kick(4, &m->wdt_last);
 		if (m->running) {
@@ -2085,6 +2137,18 @@ void tops_main(void)
 			tx_check();
 			if (!(m->loops & 255))
 				turn_check();
+		}
+		/*
+		 * Right before the mailbox: what tx_check() took must not count for a rate that comes now. A full mailbox costs
+		 * 100 ms, a stop more than 1 s, that time counts for the rates before it (ccount() wraps after 5.3 s).
+		 */
+		dt = ccount() - m->hb_t0;
+		if (dt > 1000u * MHZ && !m->hb_stopped) {
+			u32 ms = dt / (1000u * MHZ);
+
+			m->hb_t0 += ms * 1000u * MHZ;
+			OUTW[HB_WORD]++;
+			rate_tick(ms);
 		}
 		if (rd(FROM_AP_SET)) {
 			u32 cmd = rd(FROM_AP_MSG + 4), arg = rd(FROM_AP_MSG + 8), ret;

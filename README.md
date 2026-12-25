@@ -150,6 +150,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
 | 0x23 | test: inject frames to port 10 (closed loop) |
 | 0x24 | test: post one faulty TX descriptor |
 | 0x25 | test: stop the heartbeat and the watchdog reload |
+| 0x26 | ms (0 = for good, the default, at most 600000) for which a rate given with 0x11 or 0x12 while running holds. After that the direction goes back to its last rate that was given for good, or while stopped, a stop does the same. The same rate again starts the time anew. Counts for later 0x11 and 0x12 |
 
 ## Measured
 
