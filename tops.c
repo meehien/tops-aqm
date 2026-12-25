@@ -237,7 +237,7 @@ static inline u32 ret_to(void)
 #define S_RX_TORN	27	/* 27: descriptors whose words 4-7 came after word 1, 28: or not at all (rx_words_late()) */
 #define S_TX_SHIELDS	0	/* STATS(4), written by stats(): frames sent by tx_shield() */
 #define S_TX_STAG	1	/* "SHLD": this version counts them */
-#define S_TX_DIRECT	2	/* test: CFG->direct, without the ports after a tx_recover() */
+#define S_TX_DIRECT	2	/* test: CFG->direct, 0 after a tx_recover() */
 #define S_TX_DIRUP	3	/* test, since command 0x1e: upload frames posted to go past QDMA, 4: download frames */
 #define S_TX_STILL	5	/* test: longest time without a finished frame while some were in the ring, in cycles */
 #define S_TX_DTAG	6	/* test: "DRCT" */
@@ -1427,6 +1427,7 @@ struct mstate {
 	u32 hold;		/* ms a rate given while running holds, up to HOLD_MAX, 0: for good */
 	u32 rate_stay[2], hold_left[2];	/* upload, download: the rate to go back to, and in how many ms (0: it stays) */
 	u32 dir[2], still, still_t0;	/* test: S_TX_DIRUP, S_TX_STILL; since when nothing was finished */
+	u32 tx_qid;			/* test: TX word 3 of the last frame through QDMA */
 };
 /* read by the host (debugfs mem 0x300000 words 126/127): heartbeat about every millisecond, TX recoveries */
 #define HB_WORD		126
@@ -1713,7 +1714,7 @@ static u32 start(void)
 	m->tt[0] = m->tt[1] = 0;
 	m->rh[0] = m->rh[1] = 0;
 	m->tx_info[0] = m->tx_info[1] = m->tx_info[2] = 0;
-	m->tx_own = m->shields = 0;
+	m->tx_own = m->shields = m->tx_qid = 0;
 	m->dir[0] = m->dir[1] = m->still = 0;
 	m->still_t0 = ccount();
 	m->sent = m->reclaimed = m->ringfull = m->loops = 0;
@@ -1749,7 +1750,7 @@ static void tx_shield(void)
 
 	wrp(td, PKT(POOL->nbuf));		/* whatever is in there */
 	wrp(td + 8, 5u << 24);			/* TPORT 5: CDM6 -> QDMA */
-	wrp(td + 12, rdp(TXRING + (m->ctx + TXN - 1) % TXN * 32 + 12));	/* QID of the frame in front */
+	wrp(td + 12, m->tx_qid);		/* QID of the last frame that went there */
 	wrp(td + 16, 7u << 16);			/* DROP */
 	wrp(td + 20, m->tx_info[0]);
 	wrp(td + 24, m->tx_info[1]);
@@ -1766,7 +1767,7 @@ static void tx_pass(void)
 {
 	struct mstate *m = MS;
 	u32 d, got = 0, ret = 0, info = CFG->info_ports, wm = CFG->w4_copy & ~0x800fff00u, o = 0;
-	u32 direct = CFG->direct, shield = direct & DIR_BARE ? 0 : CFG->shield, past;
+	u32 now, direct = CFG->direct, shield = direct & DIR_BARE ? 0 : CFG->shield, idle = m->done == m->ctx;
 
 	m->loops++;
 	for (d = 0; d < 2; d++) {
@@ -1774,7 +1775,7 @@ static void tx_pass(void)
 
 		memw();
 		while (t != h && n < 32) {
-			u32 e = TXQ(d) + (t % QN) * 8, w0, tx, id, td, own;
+			u32 e = TXQ(d) + (t % QN) * 8, w0, tx, id, td, own, past, w5, w6, w7;
 
 			if ((m->done + TXN - 1 - m->ctx) % TXN < 2) {	/* room for a tx_shield(), too */
 				m->ringfull++;
@@ -1784,24 +1785,36 @@ static void tx_pass(void)
 			tx = rdp(e + 4);
 			id = w0 & 0xffff;
 			own = info & (1u << (tx & 0xf));
-			if (own) {
-				u32 w5 = rdp(RXINFO(id) + 8), w6 = rdp(RXINFO(id) + 12);
-				u32 w7 = rdp(RXINFO(id) + 16) & 0x7fffffffu;
-
-				if (m->tx_own && (w0 >> 16) < shield &&
-				    (w5 != m->tx_info[0] || w6 != m->tx_info[1] || w7 != m->tx_info[2]))
-					tx_shield();
-				m->tx_info[0] = w5;
-				m->tx_info[1] = w6;
-				m->tx_info[2] = w7;
-			}
-			m->tx_own = own;
-			td = TXRING + m->ctx * 32;
 			past = direct >> (tx & 0xf) & 1;
-			m->dir[d] += past;
+			w5 = w6 = w7 = 0;
+			if (own) {
+				w5 = rdp(RXINFO(id) + 8);
+				w6 = rdp(RXINFO(id) + 12);
+				w7 = rdp(RXINFO(id) + 16) & 0x7fffffffu;
+			}
+			/* frames get mixed up in QDMA only: tx_info and tx_own are about the last one that went there */
+			if (past) {
+				m->dir[d]++;
+			} else {
+				if (own) {
+					if (m->tx_own && (w0 >> 16) < shield &&
+					    (w5 != m->tx_info[0] || w6 != m->tx_info[1] || w7 != m->tx_info[2]))
+						tx_shield();
+					m->tx_info[0] = w5;
+					m->tx_info[1] = w6;
+					m->tx_info[2] = w7;
+				} else if (!(direct & DIR_BARE)) {
+					w5 = m->tx_info[0];
+					w6 = m->tx_info[1];
+					w7 = m->tx_info[2];
+				}
+				m->tx_own = own;
+				m->tx_qid = ((tx >> 4) & 0xf) << 8;
+			}
+			td = TXRING + m->ctx * 32;
 			wrp(td, PKT(id));
 			wrp(td + 8, past ? 0 : 5u << 24);	/* TPORT 5: CDM6 -> QDMA, 0: to the port in word 4 */
-			wrp(td + 12, ((tx >> 4) & 0xf) << 8);	/* QID */
+			wrp(td + 12, past ? 0 : m->tx_qid);
 			if (own) {
 				/*
 				 * Wi-Fi and MTK-tagged ports: the frame's PSE info as it came in. RX words 5-7 go back
@@ -1823,10 +1836,9 @@ static void tx_pass(void)
 				 */
 				wrp(td + 16, (tx & 0xf) << 16);	/* final PSE port */
 			}
-			past = !own && (direct & DIR_BARE);
-			wrp(td + 20, past ? 0 : m->tx_info[0]);
-			wrp(td + 24, past ? 0 : m->tx_info[1]);
-			wrp(td + 28, past ? 0 : m->tx_info[2]);
+			wrp(td + 20, w5);
+			wrp(td + 24, w6);
+			wrp(td + 28, w7);
 			memw();
 			wrp(td + 4, D_LEN(w0 >> 16) | D_LS0);
 			m->txid[m->ctx] = id;
@@ -1844,6 +1856,8 @@ static void tx_pass(void)
 		memw();
 		wr(TX_CTX, m->ctx);
 		m->sent += got;
+		if (idle)		/* what the core did since the pass before does not count */
+			m->still_t0 = ccount();
 	}
 	d = m->done;
 	while (m->done != m->ctx && (rdp(TXRING + m->done * 32 + 4) & D_DDONE)) {
@@ -1861,11 +1875,11 @@ static void tx_pass(void)
 		m->done = (m->done + 1) % TXN;
 		m->reclaimed++;
 	}
-	/* a frame that went into an empty ring waits since the pass before at most */
-	if (m->done != d || m->done == m->ctx)
-		m->still_t0 = ccount();
-	else if (ccount() - m->still_t0 > m->still)
-		m->still = ccount() - m->still_t0;
+	now = ccount();
+	if (m->done != d || m->done == m->ctx || m->failed)
+		m->still_t0 = now;
+	else if (now - m->still_t0 > m->still)
+		m->still = now - m->still_t0;
 	if (ret) {
 		memw();
 		wr(RET_H(0, 0), m->rh[0]);
@@ -1883,7 +1897,7 @@ static void tx_recover(void)
 	struct mstate *m = MS;
 	u32 i, k, t0;
 
-	CFG->direct &= DIR_BARE;	/* test: a port that takes nothing may have stopped the TDMA: through QDMA again */
+	CFG->direct = 0;		/* test: a port that takes nothing may have stopped the TDMA: through QDMA again */
 	OUTW[83] = rd(GLO_CFG);
 	OUTW[84] = rd(INT_STA);
 	OUTW[85] = rd(TX_DTX);
@@ -2300,6 +2314,7 @@ static u32 command(u32 cmd, u32 arg)
 	case 0x1e:
 		CFG->direct = arg & 0x1ffff;
 		MS->dir[0] = MS->dir[1] = MS->still = 0;
+		MS->still_t0 = ccount();
 		return 0;
 	case 0x20: return start();
 	case 0x21: return stop();
