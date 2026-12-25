@@ -400,10 +400,10 @@ static void to_host(u32 core, u32 msg1, u32 msg2)
 #define HP_WAIT		(100u * MHZ)	/* 100 us; a 96-byte job takes about 0.3 us */
 
 #ifndef MGMT
-/* copy len bytes (a multiple of 16, 16-byte aligned) and wait for it; 0 done, 1 not done in time (counted) */
-static u32 hp_copy(u32 src, u32 dst, u32 len)
+/* start a copy of len bytes (a multiple of 16, 16-byte aligned); hp_wait() has to follow before the next one */
+static void hp_start(u32 src, u32 dst, u32 len)
 {
-	u32 ch = POOL->hp, t0;
+	u32 ch = POOL->hp;
 
 	memw();			/* the core's own writes to src land first */
 	wr(ch + HP_SRC, src);
@@ -411,7 +411,13 @@ static u32 hp_copy(u32 src, u32 dst, u32 len)
 	wr(ch + HP_NUM, len / 16);
 	wr(ch + HP_START, HP_GO);
 	memw();
-	t0 = ccount();
+}
+
+/* wait for the copy; 0 done, 1 not done in time (counted) */
+static u32 hp_wait(void)
+{
+	u32 ch = POOL->hp, t0 = ccount();
+
 	while (rd(ch + HP_START) & (HP_GO | HP_BUSY))
 		if (ccount() - t0 > HP_WAIT) {
 			POOL->hp_err++;
@@ -420,6 +426,12 @@ static u32 hp_copy(u32 src, u32 dst, u32 len)
 	wr(ch + HP_CLRIRQ, 1);
 	memw();			/* before the reads of the copy */
 	return 0;
+}
+
+static u32 hp_copy(u32 src, u32 dst, u32 len)
+{
+	hp_start(src, dst, len);
+	return hp_wait();
 }
 #endif
 
@@ -467,6 +479,7 @@ static inline void post_rx(u32 d, u32 buf)
  */
 #define TORN_WAIT	(2u * MHZ)
 #define TORN_OFF	64u
+#define TORN_LATE	(3u * MHZ / 2)	/* from the first look at word 7 to the late one, about as it was */
 
 static u32 rx_words_late(u32 d)
 {
@@ -533,10 +546,11 @@ static void wait_go(u32 core, u32 *wl)
 /* RX core c: rings 2c and 2c+1. Its free list (u16, up to 4096 ids) sits in its DTCM where a scheduler keeps its
  * queue state */
 /*
- * DRAM mode: the frame's head into HDR(id). Check (IPv4 without VLAN tag): the IP total length must fit the frame
- * length from the descriptor; a copy that does not fit is made once more. Counted, never dropped for it. It guards
- * against a copy that runs ahead of the frame's data in DRAM (the TDMA's DDONE in L2 before its data in DRAM), which
- * the write-back of a mark would turn into a broken frame; it has not found one in about 10 M frames. 0: copied.
+ * DRAM mode: the frame's head into HDR(id). rx_core() starts the copy, gives the ring a new buffer meanwhile, and
+ * only then waits for it here. Check (IPv4 without VLAN tag): the IP total length must fit the frame length from the
+ * descriptor; a copy that does not fit is made once more. Counted, never dropped for it. It guards against a copy
+ * that runs ahead of the frame's data in DRAM (the TDMA's DDONE in L2 before its data in DRAM), which the write-back
+ * of a mark would turn into a broken frame; it has not found one in about 10 M frames. 0: copied.
  */
 static inline u32 head_fits(struct frame *f)
 {
@@ -550,7 +564,7 @@ static inline u32 head_fits(struct frame *f)
 
 static inline u32 head_get(u32 id, struct frame *f, u32 *stale, u32 *fixed)
 {
-	if (hp_copy(PKT(id), f->base, HDRLEN))
+	if (hp_wait())		/* the copy that rx_core() started */
 		return 1;
 	if (head_fits(f))
 		return 0;
@@ -651,7 +665,7 @@ static void rx_core(u32 c, u32 *wl)
 				ordered = order;
 			}
 			for (n = 0; n < 16; n++) {
-				u32 d, w1, w2, w3, w4 = 0, w7, len, least, dest, dir, e, byp;
+				u32 d, w1, w2, w3, w4 = 0, w7, len, least, dest, dir, e, byp, own, look, t7 = 0;
 				struct frame f;
 				struct meta m;
 
@@ -692,6 +706,8 @@ static void rx_core(u32 c, u32 *wl)
 						miss--;
 					w7 = rdp(d + 28);
 				}
+				if (!(w7 & D_DDONE))
+					t7 = ccount();
 				len = D_GETLEN(w1);
 				w2 = rdp(d + 8);
 				w3 = rdp(d + 12);
@@ -708,7 +724,9 @@ static void rx_core(u32 c, u32 *wl)
 				f.have = 0;
 				least = dest == 1 ? 64 : 60;	/* GDM1: with the tag of 4 bytes the switch takes out */
 				/* word 4 only where it is used: not for a frame to the WAN that takes no info back */
-				if (dest != wan || (info & (1u << dest)))
+				own = info & (1u << dest);
+				look = !((dir ? down : up) & 63);	/* for the host, not for every frame */
+				if (dest != wan || own || look)
 					w4 = rdp(d + 16);
 				if (!(w1 & D_LS0) || len > BUFSZ || len < 14) {
 					big++;
@@ -720,84 +738,101 @@ static void rx_core(u32 c, u32 *wl)
 				} else if (!nf) {
 					nofree++;
 					post_rx(d, PKT(id));
-				} else if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
-					hperr++;		/* the head did not arrive: frame dropped */
-					post_rx(d, PKT(id));
-				} else if (len < least && frame_pad(id, &f, least)) {
-					hperr++;
-					post_rx(d, PKT(id));
 				} else {
-					{
-						/*
-						 * the device the kernel stamped into the entry (tops_entry, 2-63), in RX w2 5:0:
-						 * proven by recomputing the kernel's hash for 4 addresses seen there
-						 */
-						u32 te = w2 & 0x3f;
+					u32 nid = freel[--nf], w5 = 0, w6 = 0;
 
-						classify(&f, dir == 0, te >= 2 ? te : 0, w3 >> 16, &m);
-					}
-					if (len < least) {
-						shrt++;
-						len = least;
-					}
-					if (!m.ip)
-						nonip++;
-					if (m.flags & PF_PACK)
-						pack++;
+					/*
+					 * DRAM mode: the copy of the head runs while the slot gets its next buffer, and
+					 * head_get() waits for what is left of it
+					 */
+					if (pl->dram)
+						hp_start(PKT(id), f.base, HDRLEN);
 					/*
 					 * no done flag (rx_words_late() gave up, or nobody waits any more): words 4
-					 * to 7 may still be on their way. They are taken as late as ever and in their
+					 * to 7 may still be on their way. The slot keeps them about as long as it did
+					 * when post_rx() came behind classify(): for the frame's info, and so that a
+					 * late word does not fall into the slot's next turn. They are taken in their
 					 * order, and the way of the frame goes by the word 4 that its info gets.
 					 */
-					if (!(w7 & D_DDONE) && (dest != wan || (info & (1u << dest))))
-						w4 = rdp(d + 16);
+					if (!(w7 & D_DDONE)) {
+						while (ccount() - t7 < TORN_LATE)
+							;
+						if (dest != wan || own || look)
+							w4 = rdp(d + 16);
+					}
 					byp = dest != wan && ((w4 >> 16) & 0xf) != wan;
-					if (info & (1u << dest)) {
-						u32 w5 = rdp(d + 20), w6 = rdp(d + 24);
-
+					if (own || look) {		/* post_rx() clears them */
+						w5 = rdp(d + 20);
+						w6 = rdp(d + 24);
 						if (!(w7 & D_DDONE))
 							w7 = rdp(d + 28);
+					}
+					if (own) {
 						wrp(RXINFO(id), w2);
 						wrp(RXINFO(id) + 4, w4);
 						wrp(RXINFO(id) + 8, w5);
 						wrp(RXINFO(id) + 12, w6);
 						wrp(RXINFO(id) + 16, w7);
-						if (!(frames & 63)) {	/* for a look from the host, not for every frame */
-							wrp(st + 4 * S_RX_INFO, w2);
-							wrp(st + 4 * (S_RX_INFO + 1), w4);
-							wrp(st + 4 * (S_RX_INFO + 2), w5);
-							wrp(st + 4 * (S_RX_INFO + 3), w6);
-							wrp(st + 4 * (S_RX_INFO + 4), w7);
-						}
 					}
-					e = RXQ(c, dir) + (qh[dir] % QN) * 16;
-					wrp(e, id | (len << 16));
-					wrp(e + 4, m.flow | ((u32)m.host << 8) | ((u32)m.sig << 16));
-					/* the IP header's offset (14, 18 or 22) in flags 7:6, for the scheduler's CE marks */
-					wrp(e + 8, m.flags | (m.l3 ? ((m.l3 - 14u) / 4) << 6 : 0) | (dest << 8) |
-						   (((w3 >> 8) & 0xf) << 12) | (byp ? E_BYP : 0) | (seq[k] << E_SEQ));
-					if (m.flags & PF_PACK)
-						wrp(e + 12, m.ack);
-					qh[dir]++;
-					if (!((dir ? down : up) & 63)) {
-						w4s[dir] = rdp(d + 16);
-						w7s[dir] = rdp(d + 28);
-						if (!dir) {
-							w5u = rdp(d + 20);
-							w6u = rdp(d + 24);
-							w2u = w2;
-							w3u = w3;
+					rxid[k][next[k]] = nid;
+					post_rx(d, PKT(nid));
+					if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
+						hperr++;		/* the head did not arrive: frame dropped */
+						freel[nf++] = id;
+					} else if (len < least && frame_pad(id, &f, least)) {
+						hperr++;
+						freel[nf++] = id;
+					} else {
+						/*
+						 * the device the kernel stamped into the entry (tops_entry, 2-63), in
+						 * RX w2 5:0: proven by recomputing the kernel's hash for 4 addresses
+						 * seen there
+						 */
+						u32 te = w2 & 0x3f;
+
+						classify(&f, dir == 0, te >= 2 ? te : 0, w3 >> 16, &m);
+						if (len < least) {
+							shrt++;
+							len = least;
 						}
+						if (!m.ip)
+							nonip++;
+						if (m.flags & PF_PACK)
+							pack++;
+						e = RXQ(c, dir) + (qh[dir] % QN) * 16;
+						wrp(e, id | (len << 16));
+						wrp(e + 4, m.flow | ((u32)m.host << 8) | ((u32)m.sig << 16));
+						/* the IP header's offset (14, 18 or 22) in flags 7:6, for CE marks */
+						wrp(e + 8, m.flags | (m.l3 ? ((m.l3 - 14u) / 4) << 6 : 0) |
+							   (dest << 8) | (((w3 >> 8) & 0xf) << 12) |
+							   (byp ? E_BYP : 0) | (seq[k] << E_SEQ));
+						if (m.flags & PF_PACK)
+							wrp(e + 12, m.ack);
+						qh[dir]++;
+						if (look) {
+							if (own) {
+								wrp(st + 4 * S_RX_INFO, w2);
+								wrp(st + 4 * (S_RX_INFO + 1), w4);
+								wrp(st + 4 * (S_RX_INFO + 2), w5);
+								wrp(st + 4 * (S_RX_INFO + 3), w6);
+								wrp(st + 4 * (S_RX_INFO + 4), w7);
+							}
+							w4s[dir] = w4;
+							w7s[dir] = w7;
+							if (!dir) {
+								w5u = w5;
+								w6u = w6;
+								w2u = w2;
+								w3u = w3;
+							}
+						}
+						if (dir)
+							down++;
+						else
+							up++;
+						frames++;
+						bytes += len;
 					}
-					if (dir)
-						down++;
-					else
-						up++;
-					frames++;
-					bytes += len;
-					id = freel[--nf];
-					rxid[k][next[k]] = id;
-					post_rx(d, PKT(id));
 				}
 				next[k] = (next[k] + 1) & (rxn - 1);
 				seq[k] += NRX;
