@@ -14,7 +14,8 @@
  *   then nothing, there was nothing else in the chip (sta_stall()).
  * - The chip sends A-MPDUs, and other stations between them. A limit from the rate alone may be too low for that: fewer
  *   frames come back then, and the limit goes down with them. So it is at least STA_BURSTS times what comes back at once.
- *   That shrinks more slowly than the limit does, and so gets it up again.
+ *   With as many A-MPDUs prepared in the chip, each is that part of the limit, whatever the limit is, and a low one would
+ *   stay. So there is a try with twice as many for 80 ms now and then, and the limit follows if more comes back at once.
  * - The limit comes from what came back in the last 1 to 2 s. Nothing for so long: no limit. So a kernel that does not
  *   see the events, or a station that sleeps, ends up without a limit and never without frames.
  * - When this has to correct much of what it counted, for two seconds, then frames and events do not match (more than
@@ -51,6 +52,8 @@
 #define STA_LIM_MIN	64u		/* one A-MPDU of a slow station */
 #define STA_LIM_MAX	2048u
 #define STA_BURSTS	3u		/* A-MPDUs: one in the air, one that the chip has prepared, and one more */
+#define STA_TRY		4u		/* so many windows at the start of a second have twice the A-MPDUs, */
+#define STA_TRY_GAP	7u		/* after up to so many seconds without */
 #define STA_PROBE	32u
 #define STA_EST_MAX	0x3fffu		/* more than the tokens of a port */
 
@@ -74,7 +77,8 @@ struct sta {
 	u32 in, fixed;	/* in this second: frames to it, and frames taken off est because they were not there */
 	u8 bad;		/* seconds in which that was too much */
 	u8 off;		/* seconds without a limit */
-	u16 pad;
+	u8 wait;	/* seconds without a try from now on */
+	u8 gap;		/* and after the next one */
 };
 
 struct sta_stats {

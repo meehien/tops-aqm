@@ -59,6 +59,8 @@ u32 sta_get(struct stas *l, u32 wcid, u32 port)
 	s->bad = s->off = 0;
 	s->cnt = s->peak[0] = s->peak[1] = 0;
 	s->last = s->burst[0] = s->burst[1] = 0;
+	s->wait = 1;		/* no try while the first frames of a download come back */
+	s->gap = 0;
 	if (wcid >= l->top)
 		l->top = wcid + 1;
 	return k;
@@ -97,7 +99,7 @@ void sta_sent(struct stas *l, u32 k, u32 now)
 
 /*
  * what the chip sends in the target time, at the highest rate of the last 1 to 2 s, but not less than l->bursts times
- * what comes back at once
+ * what comes back at once, and twice that during a try (sta_try())
  */
 static void sta_limit(struct stas *l, struct sta *s)
 {
@@ -106,6 +108,8 @@ static void sta_limit(struct stas *l, struct sta *s)
 	if (s->cnt > peak)
 		peak = s->cnt;
 	burst = s->burst[0] > s->burst[1] ? s->burst[0] : s->burst[1];
+	if (!s->wait && l->windows % STA_WINDOWS < STA_TRY)
+		burst *= 2;
 	if (!peak || !l->target || s->off) {
 		s->lim = 0;
 		return;
@@ -147,6 +151,23 @@ static void sta_stall(struct stas *l, u32 k, u32 now)
 	l->st.probes++;
 }
 
+/*
+ * A second is over. If it began with a try and more came back at once than in the one before, the limit was too low: try
+ * again. Else wait longer from time to time, as a try costs latency.
+ */
+static void sta_try(struct sta *s)
+{
+	if (s->wait) {
+		s->wait--;
+		return;
+	}
+	if (s->burst[0] > s->burst[1] + s->burst[1] / 8)
+		s->gap = 0;
+	else if (s->gap < STA_TRY_GAP)
+		s->gap = 2 * s->gap + 1;
+	s->wait = s->gap;
+}
+
 static void sta_window(struct stas *l)
 {
 	u32 k, p, sum[2] = { 0, 0 }, over[2] = { 0, 0 };
@@ -183,6 +204,7 @@ static void sta_window(struct stas *l)
 			s->peak[0] = s->cnt;
 		s->cnt = 0;
 		if (!(l->windows % STA_WINDOWS)) {
+			sta_try(s);
 			s->peak[1] = s->peak[0];
 			s->peak[0] = 0;
 			s->burst[1] = s->burst[0];

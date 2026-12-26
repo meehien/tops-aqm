@@ -1209,6 +1209,44 @@ static void t_sta_turns(void)
 			}
 }
 
+/*
+ * The chip splits what it has of a station in three A-MPDUs of up to 87 frames at once, and sends one every 20 ms. Each
+ * is a third of the limit, so a low one stays, unless there is a try. When there is nothing to gain, tries are rare
+ */
+static void t_sta_grows(void)
+{
+	u32 i, k, n, high = 0, back[3] = { 22, 22, 22 };
+
+	sim_init(16000, 0);
+	for (i = 0; i < 40 * 1000; i++) {	/* 20 s */
+		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+		k = sta_get(&SL, 1, 0);
+		if (i < 2)
+			continue;
+		if (i == 2)
+			for (n = 0; n < 66; n++)
+				sta_sent(&SL, k, sim_now);
+		if (i % 40 == 39) {
+			page[STA_PAGE_CNT + 1] += back[0];
+			page[STA_EVENTS]++;
+			back[0] = back[1];
+			back[1] = back[2];
+			back[2] = 0;
+			sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+			for (n = 0; !(SL.hold >> k & 1) && n < 1000; n++)
+				sta_sent(&SL, k, sim_now);
+			n = SL.s[k].est > back[0] + back[1] ? SL.s[k].est - back[0] - back[1] : 0;
+			back[2] = n < 87 ? n : 87;
+		}
+		page[STA_USED] = SL.s[k].est;
+		high += i >= 20 * 1000 && SL.s[k].lim > 3 * 87;
+	}
+	printf("  a limit of 66 that has to grow: %u, at once %u, high for %.1f %% of the time\n", SL.s[k].lim, back[2],
+	       high / 200.);
+	CHECK(back[2] == 87 && SL.s[k].lim >= 3 * 87, "%u at once, limit %u", back[2], SL.s[k].lim);
+	CHECK(high < 20 * 1000 / 25, "high for %u of 20000 looks", high);
+}
+
 /* a slow and a fast station at one port, and one that sends little: each has its own limit */
 static void t_sta_each(void)
 {
@@ -1561,6 +1599,7 @@ int main(void)
 	}
 	t_sta_target();
 	t_sta_turns();
+	t_sta_grows();
 	t_sta_each();
 	t_sta_jump();
 	t_sta_wrong();
