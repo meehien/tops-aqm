@@ -845,8 +845,190 @@ static void t_pacer_rate(u32 lo, u32 hi)
 	CHECK(!p.tokens, "pacer: a full bucket from before rate 0, %d tokens", p.tokens);
 }
 
+/* --- aqm_hold(): the station of a frame is in the lower half of tx here ------------------------------------------ */
+static void put_sta(u32 id, struct aqm_pkt *p, u32 flow, u32 host, u32 now)
+{
+	aqm_station(&Q, flow, p->tx & 0xf);
+	aqm_enqueue(&Q, id, p, flow, host, now);
+}
+
+/* a flow that waits for a held station and then goes to another one, as after a client got another address */
+static void t_hold_moves(void)
+{
+	struct aqm_pkt p = { .len = 1000, .sig = 1, .tx = 0x58 };
+	u32 i;
+
+	setup(F_HOSTS, 300, 0);
+	aqm_hold(&Q, 1u << 8);
+	for (i = 0; i < 4; i++)
+		put_sta(i, &p, 1, 0, 0);
+	CHECK(aqm_dequeue(&Q, 0) == AQM_NONE, "a frame for a held station");
+	p.tx = 0x59;
+	put_sta(4, &p, 1, 0, 0);
+	aqm_hold(&Q, 1u << 8);
+	for (i = 0; i < 5; i++)
+		CHECK(aqm_dequeue(&Q, 0) == i, "frame %u of the flow that moved", i);
+	CHECK(aqm_dequeue(&Q, 0) == AQM_NONE && !Q.st.backlog, "%u left", Q.st.backlog);
+}
+
+/* 200 flows wait for station 8 and fill the queues, one flow to station 9 gets its frames through: the 200 pay */
+static void t_hold_pays(u32 feat)
+{
+	static u32 pool[AQM_NPKT], of[AQM_NPKT];
+	u32 i, k, n = 0, drops = 0, lost[2] = { 0, 0 }, marks = 0, got = 0, now = 0, out;
+
+	setup(feat, 300, 0);
+	for (i = 0; i < AQM_NPKT; i++)
+		pool[n++] = i;
+	aqm_hold(&Q, 1u << 8);
+	for (i = 0; i < 20000; i++) {
+		now += 20 * MHZ;
+		for (k = 0; k < 2; k++) {
+			u32 f = k ? 201 : i % 200, id = pool[--n];
+			struct aqm_pkt p = { .len = 1514, .sig = f, .flags = 2, .tx = k ? 0x59 : 0x58 };
+
+			of[id] = k;
+			/* the free flow has a small burst waiting most of the time */
+			put_sta(id, &p, f, k, now);
+			while (drops != ndropped) {
+				id = dropped[drops++ % AQM_NPKT];
+				lost[of[id]]++;
+				pool[n++] = id;
+			}
+		}
+		if (i % 8 != 7)
+			continue;
+		while ((out = aqm_dequeue(&Q, now)) != AQM_NONE) {
+			CHECK(of[out] == 1, "a frame for a held station");
+			marks += !!(Q.cur.flags & PF_MARK);
+			got++;
+			pool[n++] = out;
+		}
+	}
+	CHECK(!lost[1] && !marks && got == 20000, "the free flow: %u lost, %u marked, %u of 20000 sent", lost[1],
+	      marks, got);
+	CHECK(lost[0] && Q.st.backlog <= 300, "the held ones: %u lost, %u wait", lost[0], Q.st.backlog);
+}
+
+/* the other way round: a flow that can send fills the queues, and the few frames that wait for station 8 stay */
+static void t_hold_keeps(void)
+{
+	u32 i;
+
+	setup(F_HOSTS, 300, 0);
+	aqm_hold(&Q, 1u << 8);
+	for (i = 0; i < 600; i++) {
+		struct aqm_pkt p = { .len = 1514, .sig = i < 50 ? i % 10 : 10, .tx = i < 50 ? 0x58 : 0x59 };
+
+		put_sta(i, &p, p.sig, i >= 50, 0);
+		if (i == 49)
+			CHECK(aqm_dequeue(&Q, 0) == AQM_NONE, "a frame for a held station");
+	}
+	for (i = 0; i < 10; i++)
+		CHECK(Q.flow[i].qlen == 5, "held flow %u has %u of 5 frames", i, Q.flow[i].qlen);
+	CHECK(Q.flow[10].qlen == 250 && ndropped == 300, "%u wait, %u dropped", Q.flow[10].qlen, ndropped);
+}
+
+/* two flows that can send are more than half together, but not each: they pay, and get their marks */
+static void t_hold_two(void)
+{
+	u32 i, k, n = 0, drops = 0, marks;
+	static u32 pool[AQM_NPKT];
+
+	setup(F_HOSTS | F_ECN, 300, 0);
+	for (i = 0; i < AQM_NPKT; i++)
+		pool[n++] = i;
+	aqm_hold(&Q, 1u << 8);
+	for (i = 0; i < 3000; i++) {
+		for (k = 0; k < 3; k++) {
+			struct aqm_pkt p = { .len = 1514, .sig = k, .flags = 2, .tx = k ? 0x59 : 0x58 };
+
+			if (!k && i >= 50)	/* the held one has 50 frames and no more */
+				continue;
+			put_sta(pool[--n], &p, k, k, 0);
+			while (drops != ndropped)
+				pool[n++] = dropped[drops++ % AQM_NPKT];
+		}
+		if (i == 49)
+			while ((k = aqm_dequeue(&Q, 0)) != AQM_NONE)
+				pool[n++] = k;
+	}
+	marks = Q.st.mark_over;
+	CHECK(Q.flow[0].qlen == 50 && Q.kept_qlen == 50, "%u of 50 held frames left", Q.flow[0].qlen);
+	CHECK(marks, "no mark although the queues are full");
+	aqm_hold(&Q, 0);
+	CHECK(!Q.kept_qlen, "%u kept with no station held", Q.kept_qlen);
+}
+
+/* random traffic for three stations, any of which may be held */
+static void t_hold(u32 seed)
+{
+	static u32 sent[32], got[32], num[AQM_NPKT], of[AQM_NPKT];
+	static u32 pool[AQM_NPKT];
+	static const u32 sta[3] = { 8, 9, 1 };
+	u32 i, k, n = 0, out, drops = 0, now = 0, hold = 0, bad_sta = 0, bad_order = 0, idle = 0, total = 0, back = 0;
+	u32 kept, bad_kept = 0;
+
+	setup(F_HOSTS, 300, 0);
+	srand(seed);
+	memset(sent, 0, sizeof(sent));
+	memset(got, 0, sizeof(got));
+	for (i = 0; i < AQM_NPKT; i++)
+		pool[n++] = i;
+	for (i = 0; i < 40000; i++) {
+		now += 100 * MHZ;
+		if (!(rand() % 50)) {
+			hold = 0;
+			for (k = 0; k < 3; k++)
+				if (rand() & 1)
+					hold |= 1u << sta[k];
+			aqm_hold(&Q, hold);
+		}
+		for (k = rand() % 3; k && n; k--) {	/* flow f: host f / 3, station f % 3 */
+			u32 f = rand() % 32, id = pool[--n];
+			struct aqm_pkt p = { .len = 60 + rand() % 1455, .sig = f, .tx = 0x50 | sta[f % 3] };
+
+			num[id] = ++sent[f];
+			of[id] = f;
+			total++;
+			put_sta(id, &p, f, f / 3, now);
+		}
+		out = aqm_dequeue(&Q, now);
+		for (k = 0, kept = 0; k < 32; k++)
+			kept += Q.flow[k].list > 2 ? Q.flow[k].qlen : 0;
+		bad_kept += kept != Q.kept_qlen;
+		while (drops != ndropped)
+			pool[n++] = dropped[drops++ % AQM_NPKT];
+		if (out == AQM_NONE) {
+			u32 may = 0;
+
+			for (k = 0; k < 32; k++)
+				may += !(hold >> sta[k % 3] & 1) ? Q.flow[k].qlen : 0;
+			idle += !!may;
+			continue;
+		}
+		bad_sta += hold >> (Q.cur.tx & 0xf) & 1;
+		bad_order += num[out] <= got[of[out]];
+		got[of[out]] = num[out];
+		pool[n++] = out;
+		back++;
+	}
+	CHECK(!bad_sta, "%u frames for a held station", bad_sta);
+	CHECK(!bad_kept, "%u times the wrong number of kept frames", bad_kept);
+	CHECK(!bad_order, "%u frames out of order", bad_order);
+	CHECK(!idle, "%u times nothing although a flow could send", idle);
+	if (seed & 1)
+		aqm_hold(&Q, 0);
+	while ((out = seed & 1 ? aqm_dequeue(&Q, now) : aqm_flush_one(&Q)) != AQM_NONE)
+		back++;
+	CHECK(back + ndropped == total && !Q.st.backlog, "%u in, %u out, %u dropped, %u left", total, back, ndropped,
+	      Q.st.backlog);
+}
+
 int main(void)
 {
+	u32 i;
+
 	for (slots = 0; slots < 2; slots++) {
 		t_law();
 		t_fifo();
@@ -872,6 +1054,14 @@ int main(void)
 		t_overack();
 		t_overmark();
 		t_overdrop();
+		for (i = 0; i < 20; i++)
+			t_hold(i);
+		t_hold_moves();
+		t_hold_keeps();
+		t_hold_two();
+		t_hold_pays(F_HOSTS);
+		t_hold_pays(F_HOSTS | F_ECN);
+		t_hold_pays(F_HOSTS | F_OVLD_DROP);
 		t_fields();
 		t_parse();
 		t_ce();

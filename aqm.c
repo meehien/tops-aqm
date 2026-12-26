@@ -66,6 +66,7 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 		f->drop_next = 0;
 		f->count = f->lastcount = 0;
 		f->host = 0;
+		f->sta = 0;
 		f->ovl = NONE;
 	}
 	for (i = 0; i < AQM_NHOST; i++) {
@@ -77,6 +78,11 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 	}
 	q->hhead = q->htail = NONE;
 	q->clk = q->clk_last = q->clk_rem = 0;
+	q->kept = q->kept_tail = NONE;
+	q->kept_qlen = 0;
+	q->hold = 0;
+	q->hfat = NONE;
+	q->hfat_max = 0;
 	q->ackf = ackf;
 	q->cfg = c;
 	q->drop = drop;
@@ -120,6 +126,8 @@ static u32 pop(struct aqm *q, struct aqm_flow *f)
 	if (f->tail_prev == id)
 		f->tail_prev = NONE;	/* the queue is down to one frame: head == tail */
 	f->qlen--;
+	if (f->list > 2)
+		q->kept_qlen--;
 	if (!f->qlen) {
 		q->nflows--;
 		f->ovl = NONE;		/* an empty flow has no head to guard; ids are reused */
@@ -197,6 +205,52 @@ static void host_pop_head(struct aqm *q)
 	q->host[hi].nexth = NONE;
 }
 
+/* a flow goes on list 1 (new) or 2 (old) of its host, and the host among the active ones */
+static void flow_start(struct aqm *q, u32 fi, u32 list)
+{
+	u32 hi = q->flow[fi].host;
+	struct aqm_host *h = &q->host[hi];
+
+	flow_append(q, h, fi, list);
+	if (!h->active) {
+		h->active = 1;
+		h->deficit = q->cfg->quantum;
+		host_append(q, hi);
+	}
+}
+
+/* a flow whose station is held: list 3 or 4 for one that was on list 1 or 2 of its host */
+static void flow_keep(struct aqm *q, u32 fi, u32 list)
+{
+	q->flow[fi].nextf = NONE;
+	q->flow[fi].list = list;
+	q->kept_qlen += q->flow[fi].qlen;
+	if (q->kept_tail == NONE)
+		q->kept = fi;
+	else
+		q->flow[q->kept_tail].nextf = fi;
+	q->kept_tail = fi;
+}
+
+/* aqm_dequeue() takes a flow off its host when it gets to it, so this looks only at the flows that waited */
+void aqm_hold(struct aqm *q, u32 stas)
+{
+	u32 fi = q->kept, next;
+
+	q->hold = stas;
+	q->kept = q->kept_tail = NONE;
+	q->kept_qlen = 0;
+	for (; fi != NONE; fi = next) {
+		struct aqm_flow *f = &q->flow[fi];
+
+		next = f->nextf;
+		if (stas >> f->sta & 1)
+			flow_keep(q, fi, f->list);
+		else
+			flow_start(q, fi, f->list - 2);	/* an empty one (overflow()) leaves in aqm_dequeue() */
+	}
+}
+
 /* --- enqueue ---------------------------------------------------------------------------------------------------- */
 
 /* a flow has grown: it is the one to drop from if it is longer now than the one overflow() keeps */
@@ -208,17 +262,24 @@ static void note_fat(struct aqm *q, u32 fi)
 		q->fat_max = bytes;
 	if (q->fat != NONE && bytes > q->flow[q->fat].bytes)
 		q->fat = fi;
+	if (q->hfat != NONE && q->flow[fi].list > 2 && bytes > q->flow[q->hfat].bytes) {
+		q->hfat = fi;
+		q->hfat_max = bytes;
+	}
 }
 
 /*
- * The longest flow by bytes loses its head frame (fq_codel's overflow behaviour). Looking for it takes about 1000
- * instructions, too many for every frame of an overload, so the flow found stays the one to drop from until it has
- * lost a quarter of its bytes. Flows only grow in aqm_enqueue(), where a flow that gets longer than this one takes its
- * place (note_fat()). So the flow that loses a frame holds at least three quarters of what the longest holds.
+ * What waits for a held station may be many flows, and none of them the longest. When it is more than half of all frames,
+ * it pays, and otherwise the longest flow does, held or not: neither side can push the other out
  */
+static int kept_most(const struct aqm *q)
+{
+	return 2 * q->kept_qlen > q->st.backlog;
+}
+
 static void overflow(struct aqm *q)
 {
-	u32 i, id;
+	u32 i, id, fi;
 
 	if (q->fat == NONE || q->flow[q->fat].bytes < q->fat_max - (q->fat_max >> 2)) {
 		q->fat = NONE;
@@ -231,7 +292,22 @@ static void overflow(struct aqm *q)
 		if (q->fat == NONE)
 			return;
 	}
-	id = pop(q, &q->flow[q->fat]);
+	fi = q->fat;
+	if (q->flow[fi].list < 3 && kept_most(q)) {
+		if (q->hfat == NONE || q->flow[q->hfat].list < 3 ||
+		    q->flow[q->hfat].bytes < q->hfat_max - (q->hfat_max >> 2)) {
+			q->hfat = NONE;
+			q->hfat_max = 0;
+			for (i = q->kept; i != NONE; i = q->flow[i].nextf)
+				if (q->flow[i].bytes > q->hfat_max) {
+					q->hfat_max = q->flow[i].bytes;
+					q->hfat = i;
+				}
+		}
+		if (q->hfat != NONE)
+			fi = q->hfat;
+	}
+	id = pop(q, &q->flow[fi]);
 	if (id != NONE)
 		drop(q, id, DR_OVER);
 }
@@ -319,6 +395,8 @@ void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 fi, u32 hi, u32 n
 	if (!f->qlen)
 		q->nflows++;
 	f->qlen++;
+	if (f->list > 2)
+		q->kept_qlen++;
 	f->bytes += p->len;
 	q->st.backlog++;
 	if (q->st.backlog > q->st.max_backlog)
@@ -326,21 +404,19 @@ void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 fi, u32 hi, u32 n
 	note_fat(q, fi % AQM_NFLOW);
 
 	if (!f->list) {
-		struct aqm_host *h = &q->host[hi];
-
 		f->host = hi;
 		f->deficit = q->cfg->quantum;
-		flow_append(q, h, fi % AQM_NFLOW, 1);
-		if (!h->active) {
-			h->active = 1;
-			h->deficit = q->cfg->quantum;
-			host_append(q, hi);
-		}
+		flow_start(q, fi % AQM_NFLOW, 1);
 	}
-	if (q->st.backlog > q->cfg->cap)
+	if (q->st.backlog > q->cfg->cap) {
 		overflow(q);
-	else if ((q->cfg->feat & (F_ECN | F_OVLD_DROP)) && q->st.backlog > q->cfg->cap - (q->cfg->cap >> 2))
+		/* the cap is lower while a station is held: get there, not only stay where it was */
+		if (q->hold && q->st.backlog > q->cfg->cap)
+			overflow(q);
+	} else if ((q->cfg->feat & (F_ECN | F_OVLD_DROP)) && (f->list > 2 || !kept_most(q)) &&
+		 q->st.backlog > q->cfg->cap - (q->cfg->cap >> 2)) {
 		overload_signal(q, f);
+	}
 }
 
 /* --- dequeue ---------------------------------------------------------------------------------------------------- */
@@ -496,6 +572,11 @@ u32 aqm_dequeue(struct aqm *q, u32 now)
 		list = h->new_head != NONE ? 1 : 2;
 		fi = list == 1 ? h->new_head : h->old_head;
 		f = &q->flow[fi];
+		if (q->hold >> f->sta & 1) {
+			flow_pop_head(q, h, list);
+			flow_keep(q, fi, list + 2);
+			continue;
+		}
 		if (f->deficit <= 0) {
 			f->deficit += c->quantum;
 			flow_pop_head(q, h, list);

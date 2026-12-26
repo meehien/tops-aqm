@@ -67,14 +67,15 @@ struct aqm_pkt {
 struct aqm_flow {
 	u16 head, tail, tail_prev, nextf;
 	u16 qlen;
-	u8 list;	/* 0 none, 1 new, 2 old */
+	u8 list;	/* 0 none, 1 new, 2 old, 3/4: held, was new/old (aqm_hold()) */
 	u8 dropping;
 	s32 deficit;
 	u32 bytes;
 	u32 first_above;	/* CoDel clock; 0 = not above target */
 	u32 drop_next;		/* CoDel clock */
 	u16 count, lastcount;
-	u16 host;
+	u8 host;
+	u8 sta;		/* station of the frame that came last, 0: none (aqm_station()) */
 	u16 ovl;	/* F_OVLD_DROP: no new overload drop as long as this frame (behind the last dropped head) is the head */
 };
 
@@ -116,6 +117,10 @@ struct aqm {
 	struct aqm_flow flow[AQM_NFLOW];
 	struct aqm_host host[AQM_NHOST];
 	u16 hhead, htail;
+	u16 kept, kept_tail;	/* flows taken off their host, because their station is held */
+	u32 hold;		/* stations that get no frame now: aqm_hold() */
+	u32 kept_qlen;		/* frames in the kept flows */
+	u32 hfat, hfat_max;	/* overflow(): the same as fat among the kept flows, and its bytes when it was chosen */
 	u32 nflows;	/* flows holding at least one frame */
 	u32 fat, fat_max;	/* overflow(): the flow to drop from, and no other flow held more bytes than this */
 	u32 ackf;	/* ACK filter on for this direction */
@@ -141,7 +146,18 @@ void aqm_tick(struct aqm *q, u32 now);
  * in the flags when it must leave with CE
  */
 u32 aqm_dequeue(struct aqm *q, u32 now);
-/* everything still queued, without AQM (stop); q->cur as above, but without the time */
+/* the station (1-31) behind which flow @fi ends, for the frame that aqm_enqueue() gets next; 0: none, never held */
+static inline void aqm_station(struct aqm *q, u32 fi, u32 sta)
+{
+	q->flow[fi % AQM_NFLOW].sta = sta;
+}
+/*
+ * hold the flows to the stations in the mask @stas, and let go of the others: their frames stay queued, and age for
+ * CoDel, while aqm_dequeue() serves the rest. A bit may also be set in q->hold directly. Call it from time to time with
+ * the same mask, too: a flow that waits may go to another station by now
+ */
+void aqm_hold(struct aqm *q, u32 stas);
+/* everything still queued, held or not, without AQM (stop); q->cur as above, but without the time */
 u32 aqm_flush_one(struct aqm *q);
 
 /*
