@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * sta.h: how many frames the Wi-Fi chip holds of each station, and when a station has enough. The chip has one long
+ * queue for a station, 100 ms of it in a full channel, and no AQM. So no more goes in than it sends in a given time,
+ * and the rest waits in aqm.c. The model is AQL in Linux (mac80211), which a frame past the CPU does not see.
+ *
+ * In: counted here, as the frames leave the scheduler. Out: counted by Linux from the chip's TX free events, in a page
+ * that the scheduler gets a copy of (struct mtk_tops_tx_done in linux/soc/mediatek/mtk_tops.h). The difference is wrong
+ * as soon as a frame or an event gets lost, so nothing here may trust it for long:
+ *
+ * - The page also has the number of TX tokens in use at the last event. The stations of a port together cannot have more
+ *   frames in the chip. What they seem to have beyond that, for a whole window, is taken off (sta_window()).
+ * - A station that is held while nothing comes back gets STA_PROBE more frames after STA_STALL. If these come back and
+ *   then nothing, there was nothing else in the chip (sta_stall()).
+ * - The chip sends A-MPDUs, and other stations between them. A limit from the rate alone may be too low for that: fewer
+ *   frames come back then, and the limit goes down with them. So it is at least STA_BURSTS times what comes back at once.
+ *   That shrinks more slowly than the limit does, and so gets it up again.
+ * - The limit comes from what came back in the last 1 to 2 s. Nothing for so long: no limit. So a kernel that does not
+ *   see the events, or a station that sleeps, ends up without a limit and never without frames.
+ * - When this has to correct much of what it counted, for two seconds, then frames and events do not match (more than
+ *   one frame in a token, say): no limit for this station for STA_OFF.
+ * - What went into the chip before this program was started is not in the count, and as long as frames wait for the station
+ *   it would never be. So a port that has many tokens in use then gets nothing until they are free, or for STA_DRAIN.
+ * - A port that was started again has nothing of what went in before. And without a good copy of the page for STA_BLIND
+ *   nobody is held, and then it is as after a start.
+ *
+ * Portable C without libc, as aqm.c.
+ */
+#ifndef STA_H
+#define STA_H
+
+#include "aqm.h"
+
+#define STA_N		32u	/* station k is bit k of a mask; 0: none */
+#define STA_WCIDS	1008u	/* wcids in the page */
+#define STA_PAGE_CNT	16u	/* the word of wcid 0; before it 4 words per port: */
+#define STA_TOKENS	0u	/* TX tokens, 0: the port is stopped */
+#define STA_USED	1u	/* in use at the last event */
+#define STA_EVENTS	2u
+#define STA_STARTS	3u
+
+/* times in us */
+#define STA_WINDOW	20000u		/* the rate is the most frames in a window of the last 1 to 2 s */
+#define STA_WINDOWS	50u		/* so many are 1 s */
+#define STA_STALL	50000u		/* much longer than the longest time between two events of a busy station */
+#define STA_BLIND	100000u
+#define STA_DRAIN	200000u		/* the longest queue seen in the chip had 2300 frames, 150 ms in a full channel */
+#define STA_TARGET_MAX	50000u
+#define STA_OFF		60u		/* seconds */
+
+#define STA_LIM_MIN	64u		/* one A-MPDU of a slow station */
+#define STA_LIM_MAX	2048u
+#define STA_BURSTS	3u		/* A-MPDUs: one in the air, one that the chip has prepared, and one more */
+#define STA_PROBE	32u
+#define STA_EST_MAX	0x3fffu		/* more than the tokens of a port */
+
+struct sta {
+	u16 wcid;
+	u8 used;
+	u8 port;	/* 0: WDMA0, 1: WDMA1 */
+	u8 fresh;	/* done is not known yet */
+	u8 idle;	/* windows without a frame to it */
+	u8 probe;	/* held, nothing came back: got frames all the same */
+	u8 allow;	/* that many are left of them */
+	u32 est;	/* frames in the chip */
+	u32 done;	/* the page's counter at the last look */
+	u32 lim;	/* 0: none */
+	u32 cnt;	/* frames that came back in this window */
+	u32 peak[2];	/* the most in a window: in this second, in the last one */
+	u32 last;	/* frames that came back at the last look */
+	u32 burst[2];	/* the most at once, as peak */
+	u32 t_out;	/* when something came back last, or the station was held */
+	u32 sent, back;	/* since the first probe */
+	u32 in, fixed;	/* in this second: frames to it, and frames taken off est because they were not there */
+	u8 bad;		/* seconds in which that was too much */
+	u8 off;		/* seconds without a limit */
+	u16 pad;
+};
+
+struct sta_stats {
+	u32 holds;	/* a station was held */
+	u32 fixed;	/* frames taken off by sta_window() and sta_stall() */
+	u32 probes;	/* sta_stall() let frames through */
+	u32 cleared;	/* and found that nothing was in the chip */
+	u32 starved;	/* the limit was too low */
+	u32 noslot;	/* frames without a limit, because of another station with the same slot */
+	u32 restarts;	/* of a port */
+	u32 off;	/* a station got no limit for STA_OFF */
+	u32 blind;	/* no copy of the page for STA_BLIND: all let go */
+};
+
+struct stas {
+	u32 mhz;	/* cycles in a us */
+	u32 target;	/* us, 0: only count */
+	u32 bursts;	/* and at least so many times what comes back at once */
+	u32 blind;	/* no page for STA_BLIND */
+	u32 hold;	/* the stations that have enough */
+	u32 t_look, t_window, windows;
+	u32 t_held;	/* when any was held last */
+	u32 top;	/* the highest wcid + 1 */
+	struct {
+		u32 starts, events;
+		u32 looks;	/* with a new event in this window */
+		u32 over;	/* the least that the stations seemed to have beyond the tokens in use */
+		u32 up;
+		u32 drain;	/* nothing goes to this port yet */
+	} port[2];
+	u32 t_start;
+	struct sta_stats st;
+	struct sta s[STA_N];
+};
+
+/* @target: us, up to STA_TARGET_MAX, 0: only count; bits 18:16: l->bursts, 0: STA_BURSTS */
+void sta_init(struct stas *l, u32 mhz, u32 target, u32 now);
+void sta_target(struct stas *l, u32 target);	/* may change at any time */
+/* the station with this wcid at this port, 0 if it cannot have a limit */
+u32 sta_get(struct stas *l, u32 wcid, u32 port);
+/* a frame to station @k leaves for the chip; may set its bit in l->hold */
+void sta_sent(struct stas *l, u32 k, u32 now);
+/*
+ * a look at the page, from time to time (much more often than STA_WINDOW); page 0: no copy this time. Changes l->hold
+ */
+void sta_look(struct stas *l, const u32 *page, u32 now);
+
+#endif

@@ -157,6 +157,11 @@ static inline void aqm_station(struct aqm *q, u32 fi, u32 sta)
  * the same mask, too: a flow that waits may go to another station by now
  */
 void aqm_hold(struct aqm *q, u32 stas);
+/* as long as flows wait it is, also with an equal mask: that may have changed in q->hold without a look at the flows */
+static inline int aqm_hold_due(const struct aqm *q, u32 stas)
+{
+	return stas != q->hold || q->kept != AQM_NONE;
+}
 /* everything still queued, held or not, without AQM (stop); q->cur as above, but without the time */
 u32 aqm_flush_one(struct aqm *q);
 

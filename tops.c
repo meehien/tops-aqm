@@ -8,6 +8,7 @@
  * (aqm.c, pacing, CE rewrite), management = host commands, TDMA set-up and stop, the only writer of the TX ring.
  */
 #include "aqm.h"
+#include "sta.h"
 #include "parse.h"
 
 #define MHZ		800u
@@ -116,6 +117,12 @@ static inline u32 chunk_ok(u32 a)
 	return !(a & 0xfffu) && a >= 0x40000000u && a <= 0x100000000ull - DCHUNK;
 }
 
+/* the page of command 0x27, 4 KiB */
+static inline u32 page_ok(u32 a)
+{
+	return !(a & 0xfffu) && a >= 0x40000000u;
+}
+
 static inline u32 PKT(u32 id)
 {
 	struct pool *p = POOL;
@@ -139,6 +146,15 @@ static inline u32 PKT(u32 id)
 #define DRQN		4096u
 typedef char dretq_fits[(DRETQ >= DINJ + NINJ * BUFSZ && DRETQ + 8u * DRQN * 4u <= 0x09800000u &&
 			 DRQN >= DNID) ? 1 : -1];
+
+/*
+ * The host's page of what the Wi-Fi chip is done with (command 0x27, sta.h) and the download scheduler's copy of it,
+ * made by HPDMA as no core loads from DRAM. The packet SRAM has room for it only with the frames in DRAM.
+ */
+#define DDONE		0x097d0000u
+#define DONE_LEN	4096u
+typedef char ddone_fits[(DDONE >= DRETQ + 8u * DRQN * 4u && DDONE + DONE_LEN <= 0x09800000u &&
+			 DONE_LEN == (STA_PAGE_CNT + STA_WCIDS) * 4u) ? 1 : -1];
 
 /* where the cores read the frame's head: the frame itself in SRAM, else its copy */
 static inline u32 HDR(u32 id)
@@ -255,6 +271,8 @@ struct shcfg {
 	u32 chunk[2];		/* DRAM chunks from the host (0: none; both set: frames in DRAM) */
 	u32 cap_req;		/* command 0x18 (0: the default of the pool in use) */
 	u32 shield;		/* command 0x1d: shorter frames get a tx_shield() when they need one; 0: none */
+	u32 done;		/* command 0x27: the host's page (DDONE), 0: none */
+	u32 sta_us;		/* command 0x28: so much may wait in the Wi-Fi chip for a station, in us (sta_target()), 0: only count */
 };
 #define CFG		((volatile struct shcfg *)C_CFG)
 
@@ -264,6 +282,8 @@ struct shcfg {
 #define QSTATE		((struct aqm *)(DTCM + 0x400))
 /* the aqm state must end well below the stack (top of DTCM, 0x40008000; the RX cores need about 3 KiB of it) */
 typedef char aqm_fits[(0x200 + sizeof(struct aqm_cfg) <= 0x400 && 0x400 + sizeof(struct aqm) <= 0x6800) ? 1 : -1];
+#define STAQ		((struct stas *)(DTCM + 0x5c00))	/* download scheduler */
+typedef char stas_fit[(0x400 + sizeof(struct aqm) <= 0x5c00 && 0x5c00 + sizeof(struct stas) <= 0x6800) ? 1 : -1];
 
 static inline u32 ccount(void)
 {
@@ -484,6 +504,11 @@ static u32 rx_words_late(u32 d)
 #define S_SC_MARKOVER	16	/* CE marks above three quarters of the cap (aqm_stats.mark_over) */
 #define S_SC_HPERR	17	/* DRAM mode: write-backs of a marked head not done in time (frame sent unmarked) */
 #define S_SC_LOOPS	18
+/* download scheduler: CFG->sta_us, "STA1", then struct sta_stats, and the station that was held last: */
+#define S_SC_STA	32
+#define S_SC_STATAG	33
+#define S_SC_STAST	34
+#define S_SC_STAONE	48	/* wcid | port << 16, frames in the chip, the limit, frames in the best window, at once */
 /* management */
 #define S_TX_SENT	0
 #define S_TX_DONE	1
@@ -933,6 +958,38 @@ static void sched_target(struct aqm_cfg *ac, u32 rate)
 	ac->l4s_step = l4s * MHZ;
 }
 
+/* the station of a frame in the chip's numbers (MTK_FOE_WINFO_WCID_V3 in RX word 6), 0: none with a limit */
+static u32 frame_sta(u32 id, u32 port)
+{
+	return sta_get(STAQ, rdp(RXINFO(id) + 12) & 0xffff, port - 8);
+}
+
+#define STA_PORTS	(3u << 8)		/* WDMA0 and 1; WDMA2 (port 13) has no Wi-Fi behind it on the R4 Pro */
+#define STA_EVERY	(500u * MHZ)
+
+static void sta_stats(u32 st, u32 *last)
+{
+	struct stas *l = STAQ;
+	u32 k;
+
+	wr(st + 4 * S_SC_STA, l->target);
+	wr(st + 4 * S_SC_STATAG, 0x31415453);
+	for (k = 0; k < sizeof(l->st) / 4; k++)
+		wr(st + 4 * (S_SC_STAST + k), ((u32 *)&l->st)[k]);
+	for (k = 1; k < STA_N; k++)
+		if (l->hold >> k & 1)
+			*last = k;
+	if (*last) {
+		struct sta *s = &l->s[*last];
+
+		wr(st + 4 * S_SC_STAONE, s->wcid | (u32)s->port << 16);
+		wr(st + 4 * (S_SC_STAONE + 1), s->est);
+		wr(st + 4 * (S_SC_STAONE + 2), s->lim);
+		wr(st + 4 * (S_SC_STAONE + 3), s->peak[0] > s->peak[1] ? s->peak[0] : s->peak[1]);
+		wr(st + 4 * (S_SC_STAONE + 4), s->burst[0] > s->burst[1] ? s->burst[0] : s->burst[1]);
+	}
+}
+
 /* scheduler core: d = 0 upload, 1 download */
 static void sched_core(u32 core, u32 d, u32 *wl)
 {
@@ -942,6 +999,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	u32 st = STATS(core), rt[2] = { 0, 0 }, th = 0, tt = 0, c, k, loops = 0, pacewait = 0, txqfull = 0, byp = 0;
 	u32 hperr = 0, nxt[2], upto[2], h[2], order, got, waits = 0, t_wait = 0;
 	u32 rate = d ? CFG->rate_down : CFG->rate_up, oh = CFG->overhead, epoch = rd(C_EPOCH);
+	u32 done = d && POOL->dram && page_ok(CFG->done) ? CFG->done : 0, t_sta = 0, last_sta = 0;
 	struct pacer pc;
 	u8 qids[16];
 
@@ -965,6 +1023,11 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		wr(st + 4 * k, 0);
 	wr(st + 4 * S_SC_RATE, rate);
 	pacer_init(&pc, rate, ccount());
+	if (done) {
+		for (k = 0; k < S_SC_STAONE + 5 - S_SC_STA; k++)
+			wr(st + 4 * (S_SC_STA + k), 0);
+		sta_init(STAQ, MHZ, CFG->sta_us, ccount());
+	}
 	wr(C_BACKLOG(d), 0);
 	while (rd(C_STOP) < 2) {
 		u32 now = ccount(), sent = 0, ob = rd(C_BACKLOG(d ^ 1));
@@ -974,6 +1037,19 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		aqm_tick(q, now);
 		/* one pool for both directions: this one may use what the other does not hold (at least 64) */
 		ac->cap = CFG->cap > ob + 64 ? CFG->cap - ob : 64;
+		if (done && now - t_sta > STA_EVERY) {
+			struct stas *l = STAQ;
+
+			t_sta = now;
+			sta_target(l, CFG->sta_us);	/* may change while it runs */
+			sta_look(l, hp_copy(done, DDONE, (4 * (STA_PAGE_CNT + l->top) + 63) & ~63u) ? 0 :
+				 (const u32 *)DDONE, now);
+			if (aqm_hold_due(q, l->hold))
+				aqm_hold(q, l->hold);
+		}
+		/* what waits for a station must leave room for the uploads */
+		if (done && now - STAQ->t_held < STA_BLIND * MHZ && ac->cap > CFG->cap / 2)
+			ac->cap = CFG->cap / 2;
 		/*
 		 * frames from both RX cores, in the order in which they came (C_ORDER). nxt: word 2 of each queue's next
 		 * entry; for an empty queue the number that core has got to, read before the queue heads
@@ -1011,6 +1087,18 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			qid = qids[tx & 0xf];
 			if (qid != 0xff)
 				tx = (tx & 0xf) | (qid & 0xf) << 4;
+			if (done && STA_PORTS >> (tx & 0xf) & 1) {
+				u32 s = frame_sta(id, tx & 0xf);
+
+				if (w2 & E_BYP) {
+					if (s)		/* never held, but it is in the chip */
+						sta_sent(STAQ, s, now);
+				} else {
+					aqm_station(q, w1 & 0xff, s);
+				}
+			} else if (!(w2 & E_BYP)) {
+				aqm_station(q, w1 & 0xff, 0);
+			}
 			if (w2 & E_BYP) {
 				/* LAN to LAN: straight to TX, no queue management, no pacing */
 				if (th - tt >= QN - 1)
@@ -1067,6 +1155,14 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			e = TXQ(d) + (th % QN) * 8;
 			wrp(e, id | ((u32)q->cur.len << 16));
 			wrp(e + 4, q->cur.tx);
+			if (done && STA_PORTS >> (q->cur.tx & 0xf) & 1) {
+				u32 s = frame_sta(id, q->cur.tx & 0xf);
+
+				if (s) {
+					sta_sent(STAQ, s, now);
+					q->hold = STAQ->hold;
+				}
+			}
 			th++;
 			sent++;
 			pacer_sent(&pc, q->cur.len + oh);
@@ -1095,6 +1191,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
 			wr(st + 4 * S_SC_HPERR, hperr);
 			wr(st + 4 * S_SC_LOOPS, loops);
+			if (done)
+				sta_stats(st, &last_sta);
 			if (ep != epoch) {
 				epoch = ep;
 				q->st.sojourn_max = 0;
@@ -1102,7 +1200,10 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			}
 		}
 	}
-	/* stop: everything still queued goes out unpaced, then the management core sends it, for as long as it does */
+	/*
+	 * stop: everything still queued goes out unpaced, then the management core sends it, for as long as it does. Not
+	 * what waits for a station that has enough: the chip would hold it, and the next start knows nothing of it
+	 */
 	while (rd(C_STOP) == 2) {
 		u32 id, e;
 
@@ -1115,6 +1216,16 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		id = aqm_flush_one(q);
 		if (id == AQM_NONE)
 			break;
+		if (done && STA_PORTS >> (q->cur.tx & 0xf) & 1) {
+			u32 s = frame_sta(id, q->cur.tx & 0xf);
+
+			if (STAQ->hold >> s & 1) {
+				on_drop(&sc, id, DR_OVER);
+				continue;
+			}
+			if (s)
+				sta_sent(STAQ, s, ccount());
+		}
 		e = TXQ(d) + (th % QN) * 8;
 		wr(e, id | ((u32)q->cur.len << 16));
 		wr(e + 4, q->cur.tx);
@@ -1133,6 +1244,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		wr(st + 4 * S_SC_RATE, rate);
 		wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
 		wr(st + 4 * S_SC_HPERR, hperr);
+		if (done)
+			sta_stats(st, &last_sta);
 	}
 }
 
@@ -1272,6 +1385,8 @@ static void defaults(void)
 	CFG->cap = 400;
 	CFG->cap_req = 0;
 	CFG->shield = 1024;
+	CFG->done = 0;
+	CFG->sta_us = 0;
 	CFG->chunk[0] = CFG->chunk[1] = 0;
 	CFG->overhead = 24;
 	for (k = 0; k < 16; k++)
@@ -2089,6 +2204,18 @@ static u32 command(u32 cmd, u32 arg)
 		CFG->chunk[arg & 1] = arg & ~1u;
 		return 0;
 	case 0x1d: CFG->shield = arg; return 0;
+	case 0x27:
+		if (MS->running)
+			return 0x10;
+		if (arg && !page_ok(arg))
+			return 0x11;
+		CFG->done = arg;
+		return 0;
+	case 0x28:
+		if ((arg & 0xffff) > STA_TARGET_MAX || arg >> 19)
+			return 0x12;
+		CFG->sta_us = arg;
+		return CFG->done ? 0 : 0x13;
 	case 0x20: return start();
 	case 0x21: return stop();
 	case 0x22: stats(); return 0;

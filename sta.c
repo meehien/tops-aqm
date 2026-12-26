@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* sta.c: see sta.h */
+#include "sta.h"
+
+void sta_target(struct stas *l, u32 target)
+{
+	l->target = (target & 0xffff) > STA_TARGET_MAX ? STA_TARGET_MAX : target & 0xffff;
+	l->bursts = target >> 16 & 7 ? target >> 16 & 7 : STA_BURSTS;
+}
+
+void sta_init(struct stas *l, u32 mhz, u32 target, u32 now)
+{
+	u32 i;
+
+	for (i = 0; i < sizeof(*l) / 4; i++)
+		((u32 *)l)[i] = 0;
+	l->mhz = mhz;
+	sta_target(l, target);
+	l->t_look = l->t_window = now;
+	l->t_held = now - STA_BLIND * mhz;
+	l->port[0].over = l->port[1].over = ~0u;
+	l->port[0].drain = l->port[1].drain = 1;
+	l->t_start = now;
+}
+
+/* nothing in the chip, and what came back so far does not count */
+static void sta_clear(struct stas *l, u32 k)
+{
+	struct sta *s = &l->s[k];
+
+	s->est = 0;
+	s->probe = 0;
+	l->hold &= ~(1u << k);
+}
+
+/* wcids come from the bottom, so up to STA_N - 1 stations have a slot each */
+u32 sta_get(struct stas *l, u32 wcid, u32 port)
+{
+	u32 k = 1 + wcid % (STA_N - 1);
+	struct sta *s = &l->s[k];
+
+	if (wcid >= STA_WCIDS)
+		return 0;
+	if (s->used && s->wcid == wcid && s->port == port)
+		return k;
+	if (s->used && s->wcid != wcid) {
+		l->st.noslot++;
+		return 0;
+	}
+	/* a new one, or it went to the other port */
+	sta_clear(l, k);
+	s->used = 1;
+	s->wcid = wcid;
+	s->port = port;
+	s->fresh = 1;
+	s->idle = 0;
+	s->lim = 0;
+	s->in = s->fixed = 0;
+	s->bad = s->off = 0;
+	s->cnt = s->peak[0] = s->peak[1] = 0;
+	s->last = s->burst[0] = s->burst[1] = 0;
+	if (wcid >= l->top)
+		l->top = wcid + 1;
+	return k;
+}
+
+static void sta_fix(struct stas *l, struct sta *s, u32 n)
+{
+	s->est -= n;
+	s->fixed += n;
+	l->st.fixed += n;
+}
+
+static void sta_hold(struct stas *l, u32 k, u32 now)
+{
+	l->hold |= 1u << k;
+	l->s[k].t_out = l->t_held = now;
+	l->st.holds++;
+}
+
+void sta_sent(struct stas *l, u32 k, u32 now)
+{
+	struct sta *s = &l->s[k];
+
+	s->idle = 0;
+	s->in++;
+	if (s->est < STA_EST_MAX)
+		s->est++;
+	if (s->probe) {
+		s->sent++;
+		if (s->allow && !--s->allow)
+			sta_hold(l, k, now);
+	} else if (s->lim && s->est >= s->lim && !(l->hold >> k & 1)) {
+		sta_hold(l, k, now);
+	}
+}
+
+/*
+ * what the chip sends in the target time, at the highest rate of the last 1 to 2 s, but not less than l->bursts times
+ * what comes back at once
+ */
+static void sta_limit(struct stas *l, struct sta *s)
+{
+	u32 peak = s->peak[0] > s->peak[1] ? s->peak[0] : s->peak[1], burst;
+
+	if (s->cnt > peak)
+		peak = s->cnt;
+	burst = s->burst[0] > s->burst[1] ? s->burst[0] : s->burst[1];
+	if (!peak || !l->target || s->off) {
+		s->lim = 0;
+		return;
+	}
+	if (peak > 0xffff)
+		peak = 0xffff;
+	s->lim = peak * l->target / STA_WINDOW;
+	if (s->lim < l->bursts * burst)
+		s->lim = l->bursts * burst;
+	if (s->lim < STA_LIM_MIN)
+		s->lim = STA_LIM_MIN;
+	if (s->lim > STA_LIM_MAX)
+		s->lim = STA_LIM_MAX;
+}
+
+/*
+ * Held, and nothing came back for STA_STALL: the station sleeps, or the count is wrong. Let a few frames through. If
+ * more than these come back, there were others in the chip. If they all come back and then nothing again, there were
+ * none.
+ */
+static void sta_stall(struct stas *l, u32 k, u32 now)
+{
+	struct sta *s = &l->s[k];
+
+	if (s->probe && s->back) {
+		if (s->est > s->sent - s->back)
+			sta_fix(l, s, s->est - (s->sent - s->back));
+		s->probe = 0;
+		l->hold &= ~(1u << k);
+		l->st.cleared++;
+		return;
+	}
+	if (!s->probe) {
+		s->probe = 1;
+		s->sent = s->back = 0;
+	}
+	s->allow = STA_PROBE;
+	l->hold &= ~(1u << k);
+	l->st.probes++;
+}
+
+static void sta_window(struct stas *l)
+{
+	u32 k, p, sum[2] = { 0, 0 }, over[2] = { 0, 0 };
+
+	for (k = 1; k < STA_N; k++)
+		if (l->s[k].used)
+			sum[l->s[k].port] += l->s[k].est;
+	for (p = 0; p < 2; p++) {
+		if (l->port[p].looks < 4)	/* too few to tell what is on its way to the chip from an error */
+			continue;
+		over[p] = l->port[p].over;
+		if (over[p] > sum[p])
+			over[p] = sum[p];
+		l->port[p].looks = 0;
+		l->port[p].over = ~0u;
+		while (over[p] > 0xffff) {	/* est * over in 32 bits */
+			over[p] >>= 1;
+			sum[p] >>= 1;
+		}
+	}
+	l->windows++;
+	for (k = 1; k < STA_N; k++) {
+		struct sta *s = &l->s[k];
+
+		if (!s->used)
+			continue;
+		p = s->port;
+		if (over[p]) {
+			u32 n = (s->est * over[p] + sum[p] - 1) / sum[p];
+
+			sta_fix(l, s, n < s->est ? n : s->est);
+		}
+		if (s->cnt > s->peak[0])
+			s->peak[0] = s->cnt;
+		s->cnt = 0;
+		if (!(l->windows % STA_WINDOWS)) {
+			s->peak[1] = s->peak[0];
+			s->peak[0] = 0;
+			s->burst[1] = s->burst[0];
+			s->burst[0] = 0;
+			if (s->off)
+				s->off--;
+			s->bad = s->fixed > s->in / 16 + STA_LIM_MIN ? s->bad + 1 : 0;
+			s->in = s->fixed = 0;
+			if (s->bad == 2) {
+				s->bad = 0;
+				if (!s->off)
+					l->st.off++;
+				s->off = STA_OFF;
+			}
+		}
+		sta_limit(l, s);
+		if (!s->lim)
+			s->probe = 0;
+		if (++s->idle > 2 * STA_WINDOWS) {
+			s->used = 0;
+			sta_clear(l, k);
+		}
+	}
+}
+
+/* t_held is not to be older than it has to be for STA_BLIND to be over */
+static void sta_held(struct stas *l, u32 now)
+{
+	if (l->hold)
+		l->t_held = now;
+	else if (now - l->t_held > STA_BLIND * l->mhz)
+		l->t_held = now - STA_BLIND * l->mhz;	/* or it would look recent when the time has wrapped */
+}
+
+void sta_look(struct stas *l, const u32 *page, u32 now)
+{
+	u32 k, p, sum[2] = { 0, 0 }, news[2];
+
+	if (!page) {
+		if (now - l->t_look > STA_BLIND * l->mhz) {
+			l->t_look = now;
+			l->st.blind += !l->blind;
+			l->blind = 1;
+			l->hold = 0;
+			for (k = 1; k < STA_N; k++)
+				l->s[k].lim = l->s[k].probe = 0;
+		}
+		sta_held(l, now);
+		return;
+	}
+	l->t_look = now;
+	if (l->blind) {
+		/* too much went in uncounted: as after a start */
+		l->blind = 0;
+		l->port[0].drain = l->port[1].drain = 1;
+		l->t_start = now;
+		for (k = 1; k < STA_N; k++) {
+			sta_clear(l, k);
+			l->s[k].fresh = 1;
+		}
+	}
+
+	for (p = 0; p < 2; p++) {
+		const u32 *w = page + 4 * p;
+		u32 up = !!w[STA_TOKENS];
+
+		news[p] = w[STA_EVENTS] != l->port[p].events;
+		if (up != l->port[p].up || w[STA_STARTS] != l->port[p].starts) {
+			for (k = 1; k < STA_N; k++)
+				if (l->s[k].used && l->s[k].port == p)
+					sta_clear(l, k);
+			l->st.restarts++;
+			l->port[p].looks = 0;
+			l->port[p].over = ~0u;
+			news[p] = 0;
+		}
+		l->port[p].up = up;
+		l->port[p].starts = w[STA_STARTS];
+		l->port[p].events = w[STA_EVENTS];
+		if (l->port[p].drain && (!l->target || !up || w[STA_USED] < STA_LIM_MIN ||
+					 now - l->t_start > STA_DRAIN * l->mhz)) {
+			l->port[p].drain = 0;
+			for (k = 1; k < STA_N; k++)
+				if (l->s[k].used && l->s[k].port == p)
+					l->hold &= ~(1u << k);
+		}
+	}
+
+	for (k = 1; k < STA_N; k++) {
+		struct sta *s = &l->s[k];
+		u32 n;
+
+		if (!s->used)
+			continue;
+		n = page[STA_PAGE_CNT + s->wcid] - s->done;
+		s->done += n;
+		if (s->fresh || n > 0xffff) {
+			s->fresh = 0;
+			n = 0;
+		}
+		if (n + s->last > s->burst[0])		/* the look may fall into the middle of it */
+			s->burst[0] = n + s->last;
+		s->last = n;
+		if (n) {
+			s->est = n < s->est ? s->est - n : 0;
+			s->cnt += n;
+			s->t_out = now;
+			s->back += n;
+			if (s->probe && s->back > s->sent)
+				s->probe = 0;		/* it slept: the count was right */
+			if (!s->lim)
+				sta_limit(l, s);	/* the first frames of a download: do not wait for the window */
+		}
+		if (l->port[s->port].drain) {
+			l->hold |= 1u << k;
+			s->t_out = now;
+		} else if (l->hold >> k & 1) {
+			if (!s->lim) {
+				l->hold &= ~(1u << k);
+			} else if (!s->probe && s->est <= s->lim - s->lim / 8) {
+				if (n && l->target && s->est < s->lim / 4 && s->lim < STA_LIM_MAX) {
+					/* the chip may have run out of frames before we heard of it */
+					s->peak[0] = 2 * (s->lim * STA_WINDOW / l->target);
+					sta_limit(l, s);
+					l->st.starved++;
+				}
+				l->hold &= ~(1u << k);
+			} else if (now - s->t_out > STA_STALL * l->mhz) {
+				sta_stall(l, k, now);
+			}
+		} else if (!s->probe && s->lim && s->est >= s->lim) {
+			sta_hold(l, k, now);
+		}
+		sum[s->port] += s->est;
+	}
+	sta_held(l, now);
+
+	for (p = 0; p < 2; p++) {
+		u32 used = page[4 * p + STA_USED], over = sum[p] > used ? sum[p] - used : 0;
+
+		if (!news[p])
+			continue;
+		l->port[p].looks++;
+		if (over < l->port[p].over)
+			l->port[p].over = over;
+	}
+
+	if (now - l->t_window >= STA_WINDOW * l->mhz) {
+		l->t_window = now;
+		sta_window(l);
+	}
+}

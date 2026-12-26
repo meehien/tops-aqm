@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "../aqm.h"
+#include "../sta.h"
 #include "../parse.h"
 
 static int fails, checks;
@@ -1025,6 +1026,485 @@ static void t_hold(u32 seed)
 	      Q.st.backlog);
 }
 
+/* --- sta.c against a model of the Wi-Fi chip ---------------------------------------------------------------------- */
+#define SIM_N	4		/* stations 0..3 with wcid 1 + n, on port n / 2 */
+#define SIM_STEP 50u		/* us */
+#define SIM_LOOK 500u
+static struct stas SL;
+static struct simsta {
+	double rate;		/* frames in a ms that the radio sends, 0: it sleeps */
+	double load;		/* frames in a ms offered, at most; the queue before the limit is not modelled */
+	double lost;		/* of its frames so many never get into the chip */
+	double unseen;		/* of its events so many Linux does not see */
+	u32 merge;		/* so many frames share a token and an event */
+	u32 ahead;		/* A-MPDUs that the chip has ready besides the one in the air */
+	u32 share;		/* stations that take turns in the channel */
+	u32 in_chip, air, t_air;	/* us left */
+	u32 ready[2];
+	double credit;
+	u32 late[64];		/* frames whose event is on its way to Linux, by 1 ms */
+	double got, wait, waitn;	/* sent over the air; in_chip summed up */
+} sim[SIM_N];
+static u32 page[1024], sim_now, sim_t, sim_lag;	/* us */
+static int sim_blind;
+
+static void sim_init(u32 target, u32 lag)
+{
+	memset(sim, 0, sizeof(sim));
+	memset(page, 0, sizeof(page));
+	page[STA_TOKENS] = page[4 + STA_TOKENS] = 8192;
+	page[STA_STARTS] = page[4 + STA_STARTS] = 1;
+	page[STA_PAGE_CNT + 1] = 0xfffffff0;	/* the counters wrap */
+	sim_t = 0;
+	sim_now = 0xfff00000;			/* and so does the time */
+	sim_lag = lag;
+	sim_blind = 0;
+	for (u32 i = 0; i < SIM_N; i++)
+		sim[i].merge = sim[i].share = 1;
+	sta_init(&SL, MHZ, target, sim_now);
+}
+
+static u32 sim_used(u32 port)
+{
+	u32 i, n = 0;
+
+	for (i = 2 * port; i < 2 * port + 2; i++)
+		n += (sim[i].in_chip + sim[i].merge - 1) / sim[i].merge;
+	return n;
+}
+
+static double rnd01(void) { return rand() / (RAND_MAX + 1.0); }
+
+static void sim_run(u32 ms)
+{
+	u32 end = sim_t + ms * 1000, i, k;
+
+	for (i = 0; i < SIM_N; i++)
+		sim[i].got = sim[i].wait = sim[i].waitn = 0;
+	for (; sim_t < end; sim_t += SIM_STEP, sim_now += SIM_STEP * MHZ) {
+		for (i = 0; i < SIM_N; i++) {
+			struct simsta *s = &sim[i];
+
+			/* the scheduler: as much as is offered and the limit allows */
+			s->credit += s->load * SIM_STEP / 1000;
+			while (s->credit >= 1) {
+				s->credit--;
+				k = sta_get(&SL, 1 + i, i / 2);
+				CHECK(k, "no slot for station %u", i);
+				if (SL.hold >> k & 1)
+					continue;
+				sta_sent(&SL, k, sim_now);
+				if (rnd01() < s->lost)
+					continue;
+				if (s->in_chip < 2263)	/* the most seen on an R4 Pro. More is dropped, with an event */
+					s->in_chip++;
+				else
+					s->late[(sim_t / 1000 + sim_lag) % 64]++;
+			}
+			/* the radio: A-MPDUs of up to 5.4 ms and 256 frames, 0.4 ms between them */
+			if (s->t_air) {
+				s->t_air = s->t_air > SIM_STEP ? s->t_air - SIM_STEP : 0;
+				if (!s->t_air) {
+					u32 n = s->air < s->in_chip ? s->air : s->in_chip;
+
+					s->in_chip -= n;
+					s->got += n;
+					s->late[(sim_t / 1000 + sim_lag) % 64] += n;
+					s->air = 0;
+				}
+			}
+			if (!s->t_air && s->rate && s->in_chip) {
+				u32 max = s->rate * 5.4 < 256 ? s->rate * 5.4 + 1 : 256, left = s->in_chip, turn;
+
+				if (s->ahead) {
+					s->air = s->ready[0] < left ? s->ready[0] : left;
+					left -= s->air;
+					for (k = 0; k + 1 < s->ahead; k++) {
+						s->ready[k] = s->ready[k + 1] < left ? s->ready[k + 1] : left;
+						left -= s->ready[k];
+					}
+					s->ready[k] = left < max ? left : max;
+				} else {
+					s->air = left < max ? left : max;
+				}
+				turn = 1000 * max / s->rate + 400;
+				s->t_air = 1000 * s->air / s->rate + 400 + (s->share - 1) * turn;
+			}
+			s->wait += s->in_chip;
+			s->waitn++;
+			/* Linux */
+			k = s->late[sim_t / 1000 % 64];
+			if (k && !(sim_t % 1000)) {
+				s->late[sim_t / 1000 % 64] = 0;
+				if (rnd01() >= s->unseen) {
+					page[STA_PAGE_CNT + 1 + i] += (k + s->merge - 1) / s->merge;
+					page[4 * (i / 2) + STA_USED] = sim_used(i / 2);
+					page[4 * (i / 2) + STA_EVENTS]++;
+				}
+			}
+		}
+		if (!(sim_t % SIM_LOOK))
+			sta_look(&SL, sim_blind ? 0 : page, sim_now);
+	}
+}
+
+/* the time a frame waits in the chip, ms, and what the radio sent of what it could */
+static double sim_wait(u32 i) { return sim[i].wait / sim[i].waitn / (sim[i].rate ? sim[i].rate : 1); }
+static double sim_part(u32 i, u32 ms)
+{
+	double air = sim[i].rate * 5.4 < 256 ? 5.4 : 256 / sim[i].rate;
+
+	return sim[i].got / (sim[i].rate * ms * air / (air + 0.4));
+}
+
+/* a full channel: the wait is near the target and nothing is lost, for slow and fast stations and late events */
+static void t_sta_target(void)
+{
+	static const double rate[] = { 2, 16, 60, 150 };
+	u32 r, lag;
+
+	for (r = 0; r < 4; r++)
+		for (lag = 0; lag <= 4; lag += 2) {
+			sim_init(16000, lag);
+			sim[0].rate = rate[r];
+			sim[0].load = rate[r] * 2;
+			sim_run(3000);
+			sim_run(5000);
+			printf("  %3.0f frames/ms, events %u ms late: %5.1f ms in the chip, %5.1f %%, limit %u\n", rate[r], lag,
+			       sim_wait(0), 100 * sim_part(0, 5000), SL.s[2].lim);
+			CHECK(sim_part(0, 5000) > 0.95, "rate %.0f lag %u: only %.1f %%", rate[r], lag,
+			      100 * sim_part(0, 5000));
+			CHECK(sim_wait(0) < (rate[r] < 4 ? 40 : 30), "rate %.0f lag %u: %.1f ms in the chip", rate[r],
+			      lag, sim_wait(0));
+		}
+}
+
+/*
+ * Stations that take turns, and a chip that has some A-MPDUs ready before they are sent. The limit must not make them
+ * smaller: fewer frames would come back, and the limit would follow them down
+ */
+static void t_sta_turns(void)
+{
+	static const u32 target[] = { 8000, 16000 };
+	u32 i, k, n;
+
+	for (i = 0; i < 2; i++)
+		for (k = 1; k < 5; k *= 2)
+			for (n = 0; n < 3; n++) {
+				double w, g;
+
+				sim_init(target[i], 2);
+				sim[0].rate = 16;
+				sim[0].load = 40;
+				sim[0].share = k;
+				sim[0].ahead = n;
+				sim_run(5000);
+				sim_run(3000);
+				w = sim_wait(0) * k;
+				g = sim_part(0, 3000) * k;
+				printf("  1 of %u stations, %u A-MPDUs ahead, target %5u: %5.1f ms, %5.1f %%, limit %u\n",
+				       k, n, target[i], w, 100 * g, SL.s[sta_get(&SL, 1, 0)].lim);
+				CHECK(g > (n < 2 ? 0.93 : 0.75), "%u %u %u: %f", k, n, target[i], g);
+				CHECK(w < 32 * k, "%u %u %u: %f ms", k, n, target[i], w);
+			}
+}
+
+/* a slow and a fast station at one port, and one that sends little: each has its own limit */
+static void t_sta_each(void)
+{
+	sim_init(16000, 1);
+	sim[0].rate = 60;
+	sim[0].load = 100;
+	sim[1].rate = 3;
+	sim[1].load = 100;
+	sim[2].rate = 100;
+	sim[2].load = 5;
+	sim_run(3000);
+	sim_run(5000);
+	CHECK(sim_part(0, 5000) > 0.95 && sim_wait(0) < 30, "fast: %.2f, %.1f ms", sim_part(0, 5000), sim_wait(0));
+	CHECK(sim_part(1, 5000) > 0.95 && sim_wait(1) < 40, "slow: %.2f, %.1f ms", sim_part(1, 5000), sim_wait(1));
+	CHECK(sim[2].got > 24900, "light: %.0f of 25000", sim[2].got);
+}
+
+/* the radio gets faster, a quiet station starts a download, and the radio gets slower */
+static void t_sta_jump(void)
+{
+	double a;
+
+	sim_init(16000, 1);
+	sim[0].rate = 6;
+	sim[0].load = 200;
+	sim_run(3000);
+	sim[0].rate = 60;
+	sim_run(100);
+	a = sim_part(0, 100);
+	sim_run(100);
+	printf("  6 to 60 frames/ms: %.0f %% in the first 100 ms, %.0f %% in the next\n", 100 * a, 100 * sim_part(0, 100));
+	CHECK(a > 0.8 && sim_part(0, 100) > 0.9, "%.2f, then %.2f", a, sim_part(0, 100));
+
+	sim_init(16000, 1);
+	sim[0].rate = 60;
+	sim[0].load = 0.5;
+	sim_run(3000);
+	sim[0].load = 200;
+	sim_run(50);
+	a = sim_part(0, 50);
+	sim_run(50);
+	printf("  0.5 to 60 frames/ms offered: %.0f %% in the first 50 ms, %.0f %% in the next\n", 100 * a,
+	       100 * sim_part(0, 50));
+	CHECK(a > 0.6 && sim_part(0, 50) > 0.9, "%.2f, then %.2f", a, sim_part(0, 50));
+
+	sim_run(3000);
+	sim[0].rate = 6;
+	sim_run(2000);
+	a = sim_wait(0);
+	sim_run(1000);
+	printf("  60 to 6 frames/ms: %.0f ms in the chip for 2 s, then %.1f ms\n", a, sim_wait(0));
+	CHECK(sim_wait(0) < 30 && sim_part(0, 1000) > 0.95, "%.1f ms", sim_wait(0));
+}
+
+/* the count goes wrong in every way: the radio still gets its frames, and there is still a limit */
+static void t_sta_wrong(void)
+{
+	static const struct { double lost, unseen; u32 merge; } c[] = {
+		{ 0.001, 0, 1 }, { 0.01, 0, 1 }, { 0.1, 0, 1 }, { 0, 0.001, 1 }, { 0, 0.02, 1 }, { 0, 0.1, 1 }, { 0, 0.2, 1 },
+		{ 0, 0, 2 },
+		{ 0, 0, 8 }, { 0.01, 0.02, 4 },
+	};
+	u32 i, r;
+
+	for (r = 16; r <= 60; r += 44)
+		for (i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+			sim_init(16000, 1);
+			sim[0].rate = r;
+			sim[0].load = 3 * r;
+			sim[0].lost = c[i].lost;
+			sim[0].unseen = c[i].unseen;
+			sim[0].merge = c[i].merge;
+			sim_run(3000);
+			sim_run(10000);
+			printf("  %u frames/ms, %4.1f %% lost, %4.1f %% of the events unseen, %u in a token: %5.1f ms, %5.1f %%, probes %u, off %u\n",
+			       r, 100 * c[i].lost, 100 * c[i].unseen, c[i].merge, sim_wait(0), 100 * sim_part(0, 10000),
+			       SL.st.probes, SL.st.off);
+			CHECK(sim_part(0, 10000) > 0.9, "only %.1f %%", 100 * sim_part(0, 10000));
+		}
+}
+
+/* things that happen once. Afterwards all is as before, within half a second */
+static void t_sta_once(u32 what)
+{
+	static const char *const name[] = { "events lost for 20 ms", "all events of 300 ms lost", "a reset of the card",
+		"1000 tokens leaked with their events", "the station leaves, and another gets its wcid",
+		"a second of sleep", "no copy of the page for 1 s", "a scan of 100 ms, again and again" };
+	u32 k = 2, i;
+
+	sim_init(16000, 1);
+	sim[0].rate = 16;
+	sim[0].load = 50;
+	sim_run(3000);
+	switch (what) {
+	case 0: case 1:
+		sim[0].unseen = 1;
+		sim_run(what ? 300 : 20);
+		sim[0].unseen = 0;
+		break;
+	case 2:
+		page[STA_TOKENS] = 0;
+		sim_run(200);
+		sim[0].in_chip = 0;
+		memset(sim[0].late, 0, sizeof(sim[0].late));
+		page[STA_TOKENS] = 8192;
+		page[STA_USED] = 0;
+		page[STA_STARTS]++;
+		break;
+	case 3:		/* the page says from now on that so many are in use for good: a station that never sends has them */
+		SL.s[k].est += 1000;
+		sim[1].in_chip = 1000;
+		break;
+	case 4:		/* its frames went without an event, the new one is on the other radio */
+		sim[0].in_chip = 0;
+		memset(sim[0].late, 0, sizeof(sim[0].late));
+		sim[0].load = 0;
+		sim_run(100);
+		sim[0].load = 100;
+		sim[0].rate = 60;
+		break;
+	case 5:
+		sim[0].rate = 0;
+		sim_run(1000);
+		sim[0].rate = 16;
+		break;
+	case 6:
+		sim_blind = 1;
+		sim_run(1000);
+		CHECK(!SL.hold, "held without a look");
+		sim_blind = 0;
+		break;
+	case 7:
+		for (i = 0; i < 20; i++) {
+			sim[0].rate = 0;
+			sim_run(100);
+			sim[0].rate = 16;
+			sim_run(400);
+		}
+		break;
+	}
+	sim_run(500);
+	sim_run(1000);
+	printf("  %s: then %.1f ms, %.1f %%, limit %u, in the chip %u, counted %u\n", name[what], sim_wait(0),
+	       100 * sim_part(0, 1000), SL.s[k].lim, sim[0].in_chip, SL.s[k].est);
+	CHECK(sim_part(0, 1000) > (what == 3 ? 0.8 : 0.93), "%s: %.1f %%", name[what], 100 * sim_part(0, 1000));
+	sim_run(3000);
+	CHECK(sim_part(0, 3000) > 0.95 && sim_wait(0) < 45, "%s, later: %.1f %%, %.1f ms", name[what],
+	      100 * sim_part(0, 3000), sim_wait(0));
+}
+
+/* the program starts again while the chip is full: only the first moment differs */
+static void t_sta_restart(void)
+{
+	sim_init(0, 1);
+	sim[0].rate = 16;
+	sim[0].load = 50;
+	sim_run(3000);
+	CHECK(sim[0].in_chip > 2000, "%u in the chip without a limit", sim[0].in_chip);
+	sta_init(&SL, MHZ, 16000, sim_now);
+	sim_run(500);
+	sim_run(2000);
+	printf("  a start with a full chip: then %.1f ms, %.1f %%\n", sim_wait(0), 100 * sim_part(0, 2000));
+	CHECK(sim_wait(0) < 30 && sim_part(0, 2000) > 0.95, "%.1f ms, %.2f", sim_wait(0), sim_part(0, 2000));
+	/* others have the tokens, for good: a delay of STA_DRAIN and no more */
+	sim[1].in_chip = 1000;
+	sta_init(&SL, MHZ, 16000, sim_now);
+	sim_run(210);
+	sim_run(2000);
+	CHECK(sim_part(0, 2000) > 0.95, "%.2f", sim_part(0, 2000));
+}
+
+/* Linux sees no event at all: no limit, ever */
+static void t_sta_unseen(void)
+{
+	sim_init(16000, 1);
+	sim[0].rate = 16;
+	sim[0].load = 20;
+	sim[0].unseen = 1;
+	sim_run(20000);
+	CHECK(!SL.st.holds && !SL.hold, "%u times held", SL.st.holds);
+	sim_init(0, 1);		/* and none when it is off */
+	sim[0].rate = 16;
+	sim[0].load = 20;
+	sim_run(5000);
+	CHECK(!SL.st.holds && !SL.hold, "%u times held", SL.st.holds);
+}
+
+/* the longest time that a station with frames waiting gets none, whatever the page says */
+static void t_sta_noise(u32 seed)
+{
+	u32 i, k, n = 0, last, worst = 0;
+
+	sim_init(16000, 0);
+	srand(seed);
+	last = sim_now;
+	for (i = 0; i < 40000; i++) {
+		sim_now += SIM_LOOK * MHZ;
+		if (rand() % 3)
+			page[rand() % 24] = rand() % 3 ? (u32)rand() % 9000 : rand() * 2u;
+		page[STA_PAGE_CNT + 1] += rand() % 40 ? 0 : rand() % 50;
+		k = sta_get(&SL, 1, 0);
+		if (!(SL.hold >> k & 1)) {
+			for (n = rand() % 60; n && !(SL.hold >> k & 1); n--)
+				sta_sent(&SL, k, sim_now);
+			last = sim_now;
+		}
+		if (sim_now - last > worst)
+			worst = sim_now - last;
+		sta_look(&SL, rand() % 10 ? page : 0, sim_now);
+	}
+	CHECK(worst <= (STA_DRAIN + STA_BLIND) * MHZ, "%u us without a frame", worst / MHZ);
+}
+
+/* wcids: a slot for each, none for one that is taken, and free again after a while */
+static void t_sta_slots(void)
+{
+	u32 i;
+
+	sim_init(16000, 1);
+	for (i = 0; i < 31; i++)
+		CHECK(sta_get(&SL, i, 0) == i + 1, "wcid %u", i);
+	CHECK(!sta_get(&SL, 31, 0) && !sta_get(&SL, 943, 1) && !sta_get(&SL, 1008, 0) && !sta_get(&SL, 0xffff, 0), "slot taken");
+	CHECK(SL.top == 31, "top %u", SL.top);
+	sim_run(3000);
+	CHECK(sta_get(&SL, 31, 0) == 1 && sta_get(&SL, 1007, 1) == 16, "slot free again");
+}
+
+/* command 0x28 with 0 while a station is held, and nearly all of its frames come back before the window is over */
+static void t_sta_off(void)
+{
+	u32 i, k;
+
+	sim_init(16000, 0);
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	k = sta_get(&SL, 1, 0);
+	for (i = 0; i < 20; i++)
+		sta_sent(&SL, k, sim_now);
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	page[STA_PAGE_CNT + 1] += 20;
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	for (i = 0; i < 2048 && !(SL.hold >> k & 1); i++)
+		sta_sent(&SL, k, sim_now);
+	CHECK(SL.hold >> k & 1, "not held: %u of %u", SL.s[k].est, SL.s[k].lim);
+	sta_target(&SL, 0);
+	page[STA_PAGE_CNT + 1] += SL.s[k].est - 4;
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	CHECK(!SL.hold, "still held");
+}
+
+/* no copy of the page for longer than the time takes to wrap: held was long ago all the same */
+static void t_sta_wrap(void)
+{
+	u32 i;
+
+	sim_init(16000, 1);
+	sim[0].rate = 16;
+	sim[0].load = 50;
+	sim_run(1000);
+	CHECK(SL.st.holds, "never held");
+	for (i = 0; i < 12000; i++) {
+		sta_look(&SL, 0, sim_now += SIM_LOOK * MHZ);
+		CHECK(i < 401 || sim_now - SL.t_held >= STA_BLIND * MHZ, "%u ms: held %u us ago", i / 2,
+		      (sim_now - SL.t_held) / MHZ);
+	}
+}
+
+/*
+ * As sched_core() does it: a held station is seen at the other port, and a frame to another one leaves before the next
+ * look. Nothing is held then, and what waited has to go
+ */
+static void t_sta_moves(void)
+{
+	struct aqm_pkt p = { .len = 1514 };
+	u32 i, k;
+
+	setup(F_HOSTS, 240, 0);
+	sim_init(16000, 0);
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	k = sta_get(&SL, 1, 0);
+	SL.hold = Q.hold = 1u << k;
+	for (i = 0; i < 5; i++) {
+		aqm_station(&Q, 1, k);
+		aqm_enqueue(&Q, i, &p, 1, 1, sim_now);
+	}
+	CHECK(aqm_dequeue(&Q, sim_now) == AQM_NONE && Q.kept_qlen == 5, "%u kept", Q.kept_qlen);
+	sta_get(&SL, 1, 1);
+	sta_sent(&SL, sta_get(&SL, 2, 1), sim_now);
+	Q.hold = SL.hold;
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	CHECK(aqm_hold_due(&Q, SL.hold), "the kept flows stay");
+	aqm_hold(&Q, SL.hold);
+	for (i = 0; aqm_dequeue(&Q, sim_now) != AQM_NONE; i++)
+		;
+	CHECK(i == 5, "%u of 5 frames", i);
+}
+
 int main(void)
 {
 	u32 i;
@@ -1079,6 +1559,21 @@ int main(void)
 		t_pacer_rate(50, 5000);		/* below 98 kbit/s rq is 0 */
 		t_pacer(10000000, 7000);
 	}
+	t_sta_target();
+	t_sta_turns();
+	t_sta_each();
+	t_sta_jump();
+	t_sta_wrong();
+	for (i = 0; i < 8; i++)
+		t_sta_once(i);
+	t_sta_restart();
+	t_sta_unseen();
+	for (i = 0; i < 20; i++)
+		t_sta_noise(i);
+	t_sta_slots();
+	t_sta_off();
+	t_sta_wrap();
+	t_sta_moves();
 	printf("%d checks, %d failed\n", checks, fails);
 	return fails != 0;
 }

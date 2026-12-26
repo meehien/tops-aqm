@@ -36,8 +36,8 @@ runtime under it.
 
 The first command gives `tops-aqm-offload.img` for cores 0-3 and `tops-aqm-mgmt.img` for the management core, in
 MediaTek's NPU image format as `scripts/npu-fw-pack.py` writes it. The header time comes from SOURCE_DATE_EPOCH when
-it is set, which makes two builds of the same tree give the same images. The second command builds `aqm.c` and
-`parse.h` for the host. It then runs 2358 checks over both buffer layouts, one in the packet SRAM and one in DRAM.
+it is set, which makes two builds of the same tree give the same images. The second command builds `aqm.c`, `sta.c`
+and `parse.h` for the host. It then runs the checks over both buffer layouts, one in the packet SRAM and one in DRAM.
 
 ## Install
 
@@ -49,7 +49,7 @@ Copy both images to `/usr/lib/firmware/mediatek` and give mtk-npu its options, f
 `aqm_wan_port` is the PSE port of the WAN GDM (1 for GDM1, 2 for GDM2, 15 for GDM3). The rates are in kbps. They
 should be just under what the line really gives, as otherwise the queue builds upstream and the AQM has nothing to
 manage. `aqm_ports` limits the steering to a mask of PSE ports. `modinfo mtk-npu` lists the rest: CoDel target and
-interval, L4S step, feature bits, cap and `aqm_dram`.
+interval, L4S step, feature bits, cap, `aqm_dram` and `aqm_sta_us`.
 
 ## Design
 
@@ -128,6 +128,14 @@ the rings and the schedulers take them by number, so a flow stays in order. If t
 on without this, until the rings have agreed with the numbers for a while. Bit 8 of statistics word 1 shows whether the
 order is kept, the word at 0x0983c420 how often it was lost since the start.
 
+### What waits in the Wi-Fi chip
+
+The Wi-Fi chip has a long queue of its own for each station, about 100 ms in a full channel. `aqm_sta_us` limits it: the
+download scheduler sends a station no more than the chip gets rid of in this time, and the rest waits in the AQM. The
+program counts what it sends to a station, and Linux what the chip is done with, in a page that the program reads. As
+soon as this page does not tell anything useful, the limit is gone. `sta.h` has the details. It needs `aqm_dram=1`, and it
+is off by default. So far it has run only on a PC.
+
 ### Host commands
 
 mtk-npu sends these to the management core. The reply is 0x300 + cmd.
@@ -144,6 +152,8 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
 | 0x1a / 0x1b | info ports (default 0x2302) / bits of RX word 4 handed back to them |
 | 0x1c | DRAM chunk: page aligned address below 4 GiB \| index 0 or 1, address 0 removes it |
 | 0x1d | frames for info ports shorter than this (bytes) get a dropped frame in front when they need one, also while running; 0 = never (default 1024) |
+| 0x27 | page aligned address below 4 GiB of the page with what the Wi-Fi chip is done with, 0 removes it (reply 0x10 while running, 0x11 for a bad address) |
+| 0x28 | us that downloads to one Wi-Fi station may wait in the chip, also while running; 0 = only count (default). Bits 18:16: at least so many A-MPDUs, 0 = 3 (reply 0x12 above 50000, 0x13 without the page) |
 | 0x20 | start: TDMA set-up, a few frames of its own to find the ring that is next (reply 0x400 if one is lost), cores run, then TOPS LIVE to the host |
 | 0x21 | stop: drain port 10, send what is queued, TDMA off (reply 0x4000: a core was not done in time, frames were dropped) |
 | 0x22 | statistics into the management core's DTCM (words 0-127, listed in tops.c) |

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# tops-aqm (README.md): offload image (cores 0-3) and management image from tops.c + aqm.c.
+# tops-aqm (README.md): offload image (cores 0-3) and management image from tops.c, aqm.c and sta.c.
 # Needs the Xtensa dc233c toolchain of the Zephyr SDK in PATH and python3. Unit tests: make -C test (gcc).
 CROSS ?= xtensa-dc233c_zephyr-elf-
 PACK  ?= scripts/npu-fw-pack.py
@@ -12,14 +12,14 @@ all: tops-aqm-offload.img tops-aqm-mgmt.img
 start.o: start.S
 	$(CROSS)gcc $(CFLAGS) -c -o $@ $<
 
-off-%.o: %.c aqm.h parse.h
+off-%.o: %.c aqm.h parse.h sta.h
 	$(CROSS)gcc $(CFLAGS) -c -o $@ $<
 
-mgmt-%.o: %.c aqm.h parse.h
+mgmt-%.o: %.c aqm.h parse.h sta.h
 	$(CROSS)gcc $(CFLAGS) -DMGMT -c -o $@ $<
 
-offload.elf: start.o off-tops.o off-aqm.o link.ld
-	$(CROSS)ld -nostdlib -T link.ld -o $@ start.o off-tops.o off-aqm.o
+offload.elf: start.o off-tops.o off-aqm.o off-sta.o link.ld
+	$(CROSS)ld -nostdlib -T link.ld -o $@ start.o off-tops.o off-aqm.o off-sta.o
 
 mgmt.elf: start.o mgmt-tops.o link.ld
 	$(CROSS)ld -nostdlib -T link.ld -o $@ start.o mgmt-tops.o
