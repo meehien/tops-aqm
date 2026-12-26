@@ -671,7 +671,7 @@ static void rx_core(u32 c, u32 *wl)
 				ordered = order;
 			}
 			for (n = 0; n < 16; n++) {
-				u32 d, w1, w2, w3, w4 = 0, w7, len, least, dest, dir, e, byp, own, look, t7 = 0;
+				u32 d, w1, w2, w3, w4 = 0, w7, len, least, dest, dir, e, byp, own, look, t7 = 0, never = 0;
 				struct frame f;
 				struct meta m;
 
@@ -702,18 +702,18 @@ static void rx_core(u32 c, u32 *wl)
 				if (w7 & D_DDONE) {
 					if (miss)
 						miss--;
-				} else if (miss < TORN_OFF) {
-					u32 never = rx_words_late(d);
-
-					torn[never]++;
-					if (never)
-						miss++;
-					else if (miss)
-						miss--;
-					w7 = rdp(d + 28);
+				} else {
+					t7 = ccount();		/* TORN_LATE counts from here, with the wait below in it */
+					if (miss < TORN_OFF) {
+						never = rx_words_late(d);
+						torn[never]++;
+						if (never)
+							miss++;
+						else if (miss)
+							miss--;
+						w7 = rdp(d + 28);
+					}
 				}
-				if (!(w7 & D_DDONE))
-					t7 = ccount();
 				len = D_GETLEN(w1);
 				w2 = rdp(d + 8);
 				w3 = rdp(d + 12);
@@ -764,6 +764,14 @@ static void rx_core(u32 c, u32 *wl)
 					if (!(w7 & D_DDONE)) {
 						while (ccount() - t7 < TORN_LATE)
 							;
+						w7 = rdp(d + 28);
+						memw();
+						if (w7 & D_DDONE) {	/* it came after all: late, but no miss */
+							torn[1] -= never;
+							torn[0] += never;
+							if (miss)
+								miss--;
+						}
 						if (dest != wan || own || look)
 							w4 = rdp(d + 16);
 					}
