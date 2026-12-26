@@ -237,7 +237,7 @@ static inline u32 ret_to(void)
 #define S_RX_TORN	27	/* 27: descriptors whose words 4-7 came after word 1, 28: or not at all (rx_words_late()) */
 #define S_TX_SHIELDS	0	/* STATS(4), written by stats(): frames sent by tx_shield() */
 #define S_TX_STAG	1	/* "SHLD": this version counts them */
-#define S_TX_DIRECT	2	/* test: CFG->direct, 0 after a tx_recover() */
+#define S_TX_DIRECT	2	/* test: what 0x1e gave, written when it comes into use; 0 after a tx_recover() */
 #define S_TX_DIRUP	3	/* test, since command 0x1e: upload frames posted to go past QDMA, 4: download frames */
 #define S_TX_STILL	5	/* test: longest time without a finished frame while some were in the ring, in cycles */
 #define S_TX_DTAG	6	/* test: "DRCT" */
@@ -1431,6 +1431,7 @@ struct mstate {
 	u32 txid[TXN];
 	u32 tx_info[3];		/* TX words 5-7 of the last frame for an info port, see tx_pass() */
 	u32 tx_own;		/* the last frame in the ring was one for an info port */
+	u32 direct;		/* CFG->direct as tx_pass() has it in use, see direct_take() */
 	u32 shields;
 	u32 hold;		/* ms a rate given while running holds, up to HOLD_MAX, 0: for good */
 	u32 rate_stay[2], hold_left[2];	/* upload, download: the rate to go back to, and in how many ms (0: it stays) */
@@ -1723,6 +1724,8 @@ static u32 start(void)
 	m->rh[0] = m->rh[1] = 0;
 	m->tx_info[0] = m->tx_info[1] = m->tx_info[2] = 0;
 	m->tx_own = m->shields = m->tx_qid = 0;
+	m->direct = CFG->direct;
+	wr(STATS(4) + 4 * S_TX_DIRECT, m->direct);
 	m->dir[0] = m->dir[1] = m->still = 0;
 	m->still_t0 = ccount();
 	m->sent = m->reclaimed = m->ringfull = m->loops = 0;
@@ -1770,14 +1773,40 @@ static void tx_shield(void)
 	m->shields++;
 }
 
+/*
+ * Take over what command 0x1e gave. What the last frame through QDMA left in tx_info would go on in the uploads for as
+ * long as the downloads go past QDMA, so begin as after a start, with 0. A tx_shield() keeps the words of the frame in
+ * front right, and without room for it the old setting goes on until the next pass.
+ */
+static void direct_take(void)
+{
+	struct mstate *m = MS;
+
+	if (m->tx_own) {
+		if ((m->done + TXN - 1 - m->ctx) % TXN < 2)
+			return;
+		tx_shield();
+		memw();
+		wr(TX_CTX, m->ctx);
+	}
+	m->tx_info[0] = m->tx_info[1] = m->tx_info[2] = 0;
+	m->tx_own = 0;
+	m->direct = CFG->direct;
+	wr(STATS(4) + 4 * S_TX_DIRECT, m->direct);
+}
+
 /* one pass of the TX owner: frames from both schedulers into the ring, finished ones back to their owners */
 static void tx_pass(void)
 {
 	struct mstate *m = MS;
 	u32 d, got = 0, ret = 0, info = CFG->info_ports, wm = CFG->w4_copy & ~0x800fff00u, o = 0;
-	u32 now, direct = CFG->direct, shield = direct & DIR_BARE ? 0 : CFG->shield, idle = m->done == m->ctx;
+	u32 now, direct, shield, idle = m->done == m->ctx;
 
 	m->loops++;
+	if (CFG->direct != m->direct)
+		direct_take();
+	direct = m->direct;
+	shield = direct & DIR_BARE ? 0 : CFG->shield;
 	for (d = 0; d < 2; d++) {
 		u32 h = rd(TXQ_H(d)), t = m->tt[d], n = 0;
 
@@ -1905,7 +1934,8 @@ static void tx_recover(void)
 	struct mstate *m = MS;
 	u32 i, k, t0;
 
-	CFG->direct = 0;		/* test: a port that takes nothing may have stopped the TDMA: through QDMA again */
+	CFG->direct = m->direct = 0;	/* test: a port that takes nothing may have stopped the TDMA: through QDMA again */
+	wr(STATS(4) + 4 * S_TX_DIRECT, 0);
 	OUTW[83] = rd(GLO_CFG);
 	OUTW[84] = rd(INT_STA);
 	OUTW[85] = rd(TX_DTX);
@@ -2241,7 +2271,6 @@ static void stats(void)
 	OUTW[86] = m->failed;
 	wr(STATS(4) + 4 * S_TX_SHIELDS, m->shields);
 	wr(STATS(4) + 4 * S_TX_STAG, 0x444c4853);
-	wr(STATS(4) + 4 * S_TX_DIRECT, CFG->direct);
 	wr(STATS(4) + 4 * S_TX_DIRUP, m->dir[0]);
 	wr(STATS(4) + 4 * S_TX_DIRUP + 4, m->dir[1]);
 	wr(STATS(4) + 4 * S_TX_STILL, m->still);
