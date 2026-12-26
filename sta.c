@@ -6,6 +6,7 @@ void sta_target(struct stas *l, u32 target)
 {
 	l->target = (target & 0xffff) > STA_TARGET_MAX ? STA_TARGET_MAX : target & 0xffff;
 	l->bursts = target >> 16 & 7 ? target >> 16 & 7 : STA_BURSTS;
+	l->share = !!(target & STA_SHARE);
 }
 
 void sta_init(struct stas *l, u32 mhz, u32 target, u32 now)
@@ -59,6 +60,7 @@ u32 sta_get(struct stas *l, u32 wcid, u32 port)
 	s->bad = s->off = 0;
 	s->cnt = s->peak[0] = s->peak[1] = 0;
 	s->last = s->burst[0] = s->burst[1] = 0;
+	s->sum[0] = s->sum[1] = 0;
 	s->wait = 1;		/* no try while the first frames of a download come back */
 	s->gap = 0;
 	if (wcid >= l->top)
@@ -98,12 +100,32 @@ void sta_sent(struct stas *l, u32 k, u32 now)
 }
 
 /*
- * what the chip sends in the target time, at the highest rate of the last 1 to 2 s, but not less than l->bursts times
- * what comes back at once, and twice that during a try (sta_try())
+ * The A-MPDUs that the chip must have of a station: l->bursts times what comes back at once. With l->share the last of
+ * them is what came back in STA_REFILL, over the last 1 to 2 s: less than one when other stations had the radio for most
+ * of that time, as these give the scheduler the time to send more. Never less than one and a half.
+ */
+static u32 sta_floor(const struct stas *l, const struct sta *s, u32 burst)
+{
+	u32 sum = s->sum[0] > s->sum[1] ? s->sum[0] : s->sum[1], more;
+
+	if (!l->share)
+		return l->bursts * burst;
+	if (sum > 0x7ffff)
+		sum = 0x7ffff;		/* sum * STA_REFILL in 32 bits */
+	more = sum * STA_REFILL / 1000000;
+	if (more > burst)
+		more = burst;
+	more += (l->bursts - 1) * burst;
+	return more > burst + burst / 2 ? more : burst + burst / 2;
+}
+
+/*
+ * what the chip sends in the target time, at the highest rate of the last 1 to 2 s, but not less than sta_floor() of
+ * what comes back at once, and of twice that during a try (sta_try())
  */
 static void sta_limit(struct stas *l, struct sta *s)
 {
-	u32 peak = s->peak[0] > s->peak[1] ? s->peak[0] : s->peak[1], burst;
+	u32 peak = s->peak[0] > s->peak[1] ? s->peak[0] : s->peak[1], burst, floor;
 
 	if (s->cnt > peak)
 		peak = s->cnt;
@@ -117,8 +139,9 @@ static void sta_limit(struct stas *l, struct sta *s)
 	if (peak > 0xffff)
 		peak = 0xffff;
 	s->lim = peak * l->target / STA_WINDOW;
-	if (s->lim < l->bursts * burst)
-		s->lim = l->bursts * burst;
+	floor = sta_floor(l, s, burst);
+	if (s->lim < floor)
+		s->lim = floor;
 	if (s->lim < STA_LIM_MIN)
 		s->lim = STA_LIM_MIN;
 	if (s->lim > STA_LIM_MAX)
@@ -209,6 +232,8 @@ static void sta_window(struct stas *l)
 			s->peak[0] = 0;
 			s->burst[1] = s->burst[0];
 			s->burst[0] = 0;
+			s->sum[1] = s->sum[0];
+			s->sum[0] = 0;
 			if (s->off)
 				s->off--;
 			s->bad = s->fixed > s->in / 16 + STA_LIM_MIN ? s->bad + 1 : 0;
@@ -228,6 +253,22 @@ static void sta_window(struct stas *l)
 			sta_clear(l, k);
 		}
 	}
+}
+
+/*
+ * @n frames came back to a station that is held, and less than a quarter of the limit is left: the chip may have had
+ * none before we heard of it. With l->share the limit may be little more than one A-MPDU, and one that comes back
+ * leaves less than that every time. So there it is a quarter of what the limit has beyond one A-MPDU, @burst, as it
+ * was before these frames. And it is this limit that must have held the station: after a higher one for a try, or for a
+ * larger A-MPDU, there is little left in any case.
+ */
+static u32 sta_starved(const struct stas *l, const struct sta *s, u32 n, u32 burst)
+{
+	if (!l->share)
+		return s->est < s->lim / 4;
+	if (s->est + n <= s->lim - s->lim / 8)
+		return 0;
+	return s->lim > burst && s->est < (s->lim - burst) / 4;
 }
 
 /* t_held is not to be older than it has to be for STA_BLIND to be over */
@@ -295,10 +336,11 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
 
 	for (k = 1; k < STA_N; k++) {
 		struct sta *s = &l->s[k];
-		u32 n;
+		u32 n, burst;
 
 		if (!s->used)
 			continue;
+		burst = s->burst[0] > s->burst[1] ? s->burst[0] : s->burst[1];
 		n = page[STA_PAGE_CNT + s->wcid] - s->done;
 		s->done += n;
 		if (s->fresh || n > 0xffff) {
@@ -311,6 +353,7 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
 		if (n) {
 			s->est = n < s->est ? s->est - n : 0;
 			s->cnt += n;
+			s->sum[0] += n;
 			s->t_out = now;
 			s->back += n;
 			if (s->probe && s->back > s->sent)
@@ -325,7 +368,7 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
 			if (!s->lim) {
 				l->hold &= ~(1u << k);
 			} else if (!s->probe && s->est <= s->lim - s->lim / 8) {
-				if (n && l->target && s->est < s->lim / 4 && s->lim < STA_LIM_MAX) {
+				if (n && l->target && sta_starved(l, s, n, burst) && s->lim < STA_LIM_MAX) {
 					/* the chip may have run out of frames before we heard of it */
 					s->peak[0] = 2 * (s->lim * STA_WINDOW / l->target);
 					sta_limit(l, s);

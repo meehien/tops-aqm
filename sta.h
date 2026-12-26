@@ -16,6 +16,11 @@
  *   frames come back then, and the limit goes down with them. So it is at least STA_BURSTS times what comes back at once.
  *   With as many A-MPDUs prepared in the chip, each is that part of the limit, whatever the limit is, and a low one would
  *   stay. So there is a try with twice as many for 80 ms now and then, and the limit follows if more comes back at once.
+ * - The last of these A-MPDUs is there for the time until the scheduler has heard of what came back and has sent more.
+ *   A station that shares the radio with others is not sent to for most of that time, and each of its A-MPDUs waits for
+ *   one of every other station: with five stations three A-MPDUs are 90 ms and more. So with bit 19 of the target this
+ *   last one is only what the station got in STA_REFILL at its rate of the last 1 to 2 s, which is a whole one for a
+ *   station that is alone.
  * - The limit comes from what came back in the last 1 to 2 s. Nothing for so long: no limit. So a kernel that does not
  *   see the events, or a station that sleeps, ends up without a limit and never without frames.
  * - When this has to correct much of what it counted, for two seconds, then frames and events do not match (more than
@@ -52,6 +57,8 @@
 #define STA_LIM_MIN	64u		/* one A-MPDU of a slow station */
 #define STA_LIM_MAX	2048u
 #define STA_BURSTS	3u		/* A-MPDUs: one in the air, one that the chip has prepared, and one more */
+#define STA_REFILL	8000u		/* an A-MPDU is up to 5.5 ms long; then the event comes, and the scheduler looks */
+#define STA_SHARE	(1u << 19)	/* in the target: the last A-MPDU by the station's share of the radio */
 #define STA_TRY		4u		/* so many windows at the start of a second have twice the A-MPDUs, */
 #define STA_TRY_GAP	7u		/* after up to so many seconds without */
 #define STA_PROBE	32u
@@ -72,6 +79,7 @@ struct sta {
 	u32 peak[2];	/* the most in a window: in this second, in the last one */
 	u32 last;	/* frames that came back at the last look */
 	u32 burst[2];	/* the most at once, as peak */
+	u32 sum[2];	/* all that came back: in this second, in the last one */
 	u32 t_out;	/* when something came back last, or the station was held */
 	u32 sent, back;	/* since the first probe */
 	u32 in, fixed;	/* in this second: frames to it, and frames taken off est because they were not there */
@@ -97,6 +105,7 @@ struct stas {
 	u32 mhz;	/* cycles in a us */
 	u32 target;	/* us, 0: only count */
 	u32 bursts;	/* and at least so many times what comes back at once */
+	u32 share;	/* the last of them by the station's share of the radio (STA_SHARE) */
 	u32 blind;	/* no page for STA_BLIND */
 	u32 hold;	/* the stations that have enough */
 	u32 t_look, t_window, windows;
@@ -114,7 +123,7 @@ struct stas {
 	struct sta s[STA_N];
 };
 
-/* @target: us, up to STA_TARGET_MAX, 0: only count; bits 18:16: l->bursts, 0: STA_BURSTS */
+/* @target: us, up to STA_TARGET_MAX, 0: only count; bits 18:16: l->bursts, 0: STA_BURSTS; bit 19: STA_SHARE */
 void sta_init(struct stas *l, u32 mhz, u32 target, u32 now);
 void sta_target(struct stas *l, u32 target);	/* may change at any time */
 /* the station with this wcid at this port, 0 if it cannot have a limit */

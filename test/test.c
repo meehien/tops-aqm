@@ -1337,6 +1337,149 @@ static void t_sta_target(void)
 }
 
 /*
+ * STA_SHARE: a station that has the radio one time in five needs less than three A-MPDUs in the chip, as the others give
+ * the scheduler the time to send more. One that is alone gets what it got before. An A-MPDU has 87 frames here and takes
+ * @turn ms. @load: frames in a ms that the scheduler has for the station.
+ */
+static void t_sta_share_one(u32 target, u32 turn, u32 load, u32 lo, u32 hi, int starve)
+{
+	u32 i, k = 0, n, chip = 0, low = 87, least = ~0u, most = 0, credit = 0;
+
+	sim_init(target, 0);
+	for (i = 0; i < 20 * 1000; i++) {	/* 10 s */
+		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+		k = sta_get(&SL, 1, 0);
+		credit += load;
+		for (; credit >= 2 && !(SL.hold >> k & 1); credit -= 2) {
+			sta_sent(&SL, k, sim_now);
+			chip++;
+		}
+		if (credit > 2 * 87)
+			credit = 2 * 87;
+		if (i % (2 * turn) == 2 * turn - 1) {
+			n = chip < 87 ? chip : 87;
+			if (i >= 10 * 1000 && n < low)
+				low = n;
+			chip -= n;
+			page[STA_PAGE_CNT + 1] += n;
+			page[STA_EVENTS]++;
+		}
+		page[STA_USED] = chip;
+		/* not in a try, and not in the window after it */
+		if (i >= 10 * 1000 && SL.windows % STA_WINDOWS > STA_TRY) {
+			if (SL.s[k].lim < least)
+				least = SL.s[k].lim;
+			if (SL.s[k].lim > most)
+				most = SL.s[k].lim;
+		}
+	}
+	printf("  target %#x, the radio every %2u ms, %2u frames/ms: limit %u to %u, at least %u at once, starved %u\n",
+	       target, turn, load, least, most, low, SL.st.starved);
+	CHECK(least >= lo && most <= hi, "target %#x turn %u: limit %u to %u, not %u to %u", target, turn, least, most, lo,
+	      hi);
+	CHECK(starve || low == 87, "target %#x turn %u: only %u frames at once", target, turn, low);
+	CHECK(!starve == !SL.st.starved, "target %#x turn %u: starved %u times", target, turn, SL.st.starved);
+}
+
+static void t_sta_share(void)
+{
+	/* alone: three A-MPDUs or 16 ms, with and without */
+	t_sta_share_one(16000, 6, 80, 261, 280, 0);
+	t_sta_share_one(16000 | STA_SHARE, 6, 80, 261, 280, 0);
+	/* alone with a low target, so that the A-MPDUs count: all three, or both. Also at twice the rate */
+	t_sta_share_one(4000 | STA_SHARE, 6, 80, 261, 261, 0);
+	t_sta_share_one(4000 | 2 << 16 | STA_SHARE, 6, 80, 174, 174, 0);
+	t_sta_share_one(4000 | STA_SHARE, 3, 80, 261, 261, 0);
+	/* one of five: three, then two and a quarter, then one and a half */
+	t_sta_share_one(16000, 30, 80, 261, 261, 0);
+	t_sta_share_one(16000 | STA_SHARE, 30, 80, 2 * 87 + 22, 2 * 87 + 24, 0);
+	t_sta_share_one(16000 | 2 << 16 | STA_SHARE, 30, 80, 87 + 43, 87 + 44, 0);
+	/* little more offered than the radio takes: an A-MPDU that comes back leaves few frames, and that is no reason
+	 * for a higher limit */
+	t_sta_share_one(16000 | 2 << 16 | STA_SHARE, 30, 3, 87 + 43, 87 + 44, 0);
+	t_sta_share_one(16000 | 2 << 16, 30, 3, 2 * 87, 2 * 87, 0);
+	/* one A-MPDU: without STA_SHARE each that comes back leaves less than a quarter, as it always did */
+	t_sta_share_one(16000 | 1 << 16, 30, 80, 87, 4 * 87, 1);
+	t_sta_share_one(16000 | 1 << 16 | STA_SHARE, 30, 80, 87 + 43, 87 + 44, 0);
+}
+
+/*
+ * STA_SHARE, one of five, one and a half A-MPDUs. A try has just doubled the limit, and an A-MPDU that is a little
+ * larger than the ones before comes back: what is left is little for the new limit, but that was not what held the
+ * station. Later all that the chip has comes back at once: then the limit was too low.
+ */
+static void t_sta_share_starved(void)
+{
+	u32 i, k = 0, n, chip = 0, w = 0, tries = 0, most = 0, all = 0;
+
+	sim_init(16000 | 2 << 16 | STA_SHARE, 0);
+	for (i = 0; i < 20 * 1000; i++) {	/* 10 s */
+		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+		k = sta_get(&SL, 1, 0);
+		for (n = 0; n < 40 && !(SL.hold >> k & 1); n++) {
+			sta_sent(&SL, k, sim_now);
+			chip++;
+		}
+		n = 0;
+		if (i % 60 == 59)
+			n = 87;
+		if (i >= 10 * 1000 && SL.windows != w && SL.s[k].lim >= 3 * 87 && chip >= 88) {
+			n = 88;		/* the first look after the limit went up */
+			tries++;
+		}
+		if (i == 19 * 1000) {
+			n = chip;
+			all = SL.st.starved;
+		}
+		w = SL.windows;
+		chip -= n;
+		page[STA_PAGE_CNT + 1] += n;
+		page[STA_EVENTS] += !!n;
+		page[STA_USED] = chip;
+		if (i >= 10 * 1000 && i < 19 * 1000 && SL.s[k].lim > most)
+			most = SL.s[k].lim;
+	}
+	printf("  %u tries with a larger A-MPDU: limit up to %u, starved %u; then all at once: starved %u\n", tries, most,
+	       all, SL.st.starved);
+	CHECK(tries, "no try");
+	CHECK(!all && most <= 3 * 88 + 2, "after a try: starved %u, limit %u", all, most);
+	CHECK(SL.st.starved == all + 1, "all came back: starved %u", SL.st.starved - all);
+}
+
+/*
+ * STA_SHARE and more frames in a second than any radio sends: the share of the radio is all of it, and three times what
+ * comes back at once is the limit, as without. No sum of a second may wrap on the way.
+ */
+static void t_sta_share_much(void)
+{
+	u32 i, k, n, chip = 0, least = ~0u, most = 0;
+
+	sim_init(1000 | STA_SHARE, 0);
+	for (i = 0; i < 20 * 1000; i++) {	/* 10 s, 600000 frames in each */
+		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+		k = sta_get(&SL, 1, 0);
+		for (n = 0; n < 300 && !(SL.hold >> k & 1); n++) {
+			sta_sent(&SL, k, sim_now);
+			chip++;
+		}
+		n = chip < 300 ? chip : 300;
+		chip -= n;
+		page[STA_PAGE_CNT + 1] += n;
+		page[STA_EVENTS] += !!n;
+		page[STA_USED] = chip;
+		if (i >= 10 * 1000 && SL.windows % STA_WINDOWS > STA_TRY) {
+			if (SL.s[k].lim < least)
+				least = SL.s[k].lim;
+			if (SL.s[k].lim > most)
+				most = SL.s[k].lim;
+		}
+	}
+	printf("  300 frames in every look: limit %u to %u, starved %u\n", least, most, SL.st.starved);
+	CHECK(least == 1800 && most == 1800, "300 frames in every look: limit %u to %u", least, most);
+	CHECK(!SL.st.starved, "300 frames in every look: starved %u times", SL.st.starved);
+}
+
+/*
  * Stations that take turns, and a chip that has some A-MPDUs ready before they are sent. The limit must not make them
  * smaller: fewer frames would come back, and the limit would follow them down
  */
@@ -1758,6 +1901,9 @@ int main(void)
 		t_pacer(10000000, 7000);
 	}
 	t_sta_target();
+	t_sta_share();
+	t_sta_share_starved();
+	t_sta_share_much();
 	t_sta_turns();
 	t_sta_grows();
 	t_sta_each();

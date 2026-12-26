@@ -2344,7 +2344,7 @@ static u32 command(u32 cmd, u32 arg)
 		CFG->done = arg;
 		return 0;
 	case 0x28:
-		if ((arg & 0xffff) > STA_TARGET_MAX || arg >> 19)
+		if ((arg & 0xffff) > STA_TARGET_MAX || arg >> 20)
 			return 0x12;
 		CFG->sta_us = arg;
 		return CFG->done ? 0 : 0x13;
