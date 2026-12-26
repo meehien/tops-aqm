@@ -967,6 +967,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 
 		loops++;
 		wdt_kick(core, wl);
+		aqm_tick(q, now);
 		/* one pool for both directions: this one may use what the other does not hold (at least 64) */
 		ac->cap = CFG->cap > ob + 64 ? CFG->cap - ob : 64;
 		/*

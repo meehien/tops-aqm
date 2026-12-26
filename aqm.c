@@ -76,6 +76,7 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 		h->deficit = 0;
 	}
 	q->hhead = q->htail = NONE;
+	q->clk = q->clk_last = q->clk_rem = 0;
 	q->ackf = ackf;
 	q->cfg = c;
 	q->drop = drop;
@@ -122,6 +123,7 @@ static u32 pop(struct aqm *q, struct aqm_flow *f)
 	if (!f->qlen) {
 		q->nflows--;
 		f->ovl = NONE;		/* an empty flow has no head to guard; ids are reused */
+		f->first_above = 0;	/* whoever emptied it: the next frames start a new interval */
 	}
 	f->bytes -= q->cur.len;
 	return id;
@@ -343,9 +345,26 @@ void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 fi, u32 hi, u32 n
 
 /* --- dequeue ---------------------------------------------------------------------------------------------------- */
 
+/*
+ * CoDel compares times that can lie seconds apart. The cycle counter turns negative after 2.7 s, so CoDel has a clock
+ * of its own in units of 1024 cycles (1.28 us), as Linux has with codel_time_t.
+ */
+#define CLK_SHIFT	10
+
+void aqm_tick(struct aqm *q, u32 now)
+{
+	u32 dt = now - q->clk_last;
+
+	q->clk_last = now;
+	q->clk += dt >> CLK_SHIFT;
+	q->clk_rem += dt & ((1u << CLK_SHIFT) - 1);
+	q->clk += q->clk_rem >> CLK_SHIFT;
+	q->clk_rem &= (1u << CLK_SHIFT) - 1;
+}
+
 static u32 control_law(const struct aqm_cfg *c, u32 t, u32 count)
 {
-	return t + c->law[count < AQM_CTAB ? count : AQM_CTAB - 1];
+	return t + (c->law[count < AQM_CTAB ? count : AQM_CTAB - 1] >> CLK_SHIFT);
 }
 
 static s32 should_drop(struct aqm *q, struct aqm_flow *f, u32 now)
@@ -358,12 +377,16 @@ static s32 should_drop(struct aqm *q, struct aqm_flow *f, u32 now)
 		return 0;
 	}
 	if (!f->first_above) {
-		f->first_above = now + c->interval;
+		f->first_above = q->clk + (c->interval >> CLK_SHIFT);
 		if (!f->first_above)
 			f->first_above = 1;	/* 0 means "not above" */
 		return 0;
 	}
-	return after_eq(now, f->first_above);
+	if (!after_eq(q->clk, f->first_above))
+		return 0;
+	/* close behind the clock, so that it never comes to lie in the future, however long the queue stands */
+	f->first_above = q->clk ? q->clk : ~0u;
+	return 1;
 }
 
 static s32 ecn_capable(struct aqm *q)
@@ -396,8 +419,9 @@ static u32 codel_dequeue(struct aqm *q, struct aqm_flow *f, u32 now)
 		if (!d) {
 			f->dropping = 0;
 		} else {
-			while (f->dropping && after_eq(now, f->drop_next)) {
-				f->count++;
+			while (f->dropping && after_eq(q->clk, f->drop_next)) {
+				if (f->count < 0xffffu)
+					f->count++;
 				if (ecn_capable(q)) {
 					q->cur.flags |= PF_MARK;
 					q->st.mark_codel++;
@@ -426,17 +450,19 @@ static u32 codel_dequeue(struct aqm *q, struct aqm_flow *f, u32 now)
 		} else {
 			drop(q, id, DR_CODEL);
 			id = pop(q, f);
-			if (id != NONE)
-				load(q, id);
+			if (id == NONE)
+				return NONE;
+			load(q, id);
+			should_drop(q, f, now);	/* as Linux: clears first_above if the queue is short now */
 		}
 		f->dropping = 1;
 		delta = (u32)f->count - f->lastcount;
-		if (delta > 1 && (s32)(now - f->drop_next) < (s32)(16u * c->interval))
+		if (delta > 1 && q->clk - f->drop_next < 16u * (c->interval >> CLK_SHIFT))
 			f->count = delta;
 		else
 			f->count = 1;
 		f->lastcount = f->count;
-		f->drop_next = control_law(c, now, f->count);
+		f->drop_next = control_law(c, q->clk, f->count);
 	}
 	return id;
 }
@@ -445,6 +471,8 @@ u32 aqm_dequeue(struct aqm *q, u32 now)
 {
 	const struct aqm_cfg *c = q->cfg;
 	u32 guard = 4 * (AQM_NHOST + AQM_NFLOW) + 16;
+
+	aqm_tick(q, now);
 
 	while (guard--) {
 		u32 hi = q->hhead, fi, list, id, soj;
