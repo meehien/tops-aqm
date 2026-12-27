@@ -530,6 +530,52 @@ static void t_pacer(u32 kbps)
 	      frames, want);
 }
 
+/*
+ * Frames below the Ethernet minimum, as the PPE hands them over: a 60 byte frame without its VLAN tag has 56 bytes.
+ * A TCP ACK, UDP with 0 to 20 bytes and TCP with 1 to 9 bytes of data, each at the length of its packet and with
+ * the padding that is left of a 60 byte frame.
+ */
+static void short_one(u32 base, u32 pkt, u32 len)
+{
+	u32 i, tot = 0, end = len < MINTX ? MINTX : len;
+	unsigned char was[80];
+	struct meta a, b;
+
+	for (i = len; i < 80; i++)
+		mem[base + i] = 0xa5;		/* what an earlier frame left in the buffer */
+	memcpy(was, mem + base, 80);
+	CHECK(len >= MINRX && head_fits(base, len), "short frame accepted: packet %u length %u", pkt, len);
+	parse_one(base, len, 0, 0, &a);
+	pad_head(base, len);
+	parse_one(base, end, 0, 0, &b);
+	for (i = len; i < end; i++)
+		tot += mem[base + i];
+	CHECK(!memcmp(was, mem + base, len), "frame unchanged up to its length %u", len);
+	CHECK(!tot, "zeros from %u to %u", len, end);
+	CHECK(!memcmp(was + end, mem + base + end, 80 - end), "nothing written behind byte %u", end);
+	CHECK(a.flow == b.flow && a.sig == b.sig && a.host == b.host && a.flags == b.flags && a.ack == b.ack,
+	      "same class before and after the padding, length %u", len);
+}
+
+static void t_short(void)
+{
+	u32 base = 2048, k, v, pkt;
+
+	for (k = 0; k < 31; k++)
+		for (v = 0; v < 2; v++) {
+			pkt = !k ? build(base, 0, 0, 0, 6, 0x10, 0, 0, 0) :
+			      k < 22 ? build(base, 0, 0, 0, 17, 0, k - 1, 0, 0) :
+				       build(base, 0, 0, 0, 6, 0x18, k - 21, 0, 0);
+			short_one(base, pkt, v && pkt < 56 ? 56 : pkt);
+		}
+	/* a head that does not belong to the frame is still found */
+	build(base, 0, 0, 0, 6, 0x10, 1000, 0, 0);
+	CHECK(!head_fits(base, 56) && !head_fits(base, 60) && !head_fits(base, 1514), "stale head, IP length %u", 1040);
+	CHECK(head_fits(base, 1054), "long frame, length %u", 1054);
+	build(base, 0, 0, 0, 6, 0x10, 0, 0, 0);
+	CHECK(!head_fits(base, 1514) && !head_fits(base, 53), "short head for a long frame, IP length %u", 40);
+}
+
 int main(void)
 {
 	for (slots = 0; slots < 2; slots++) {
@@ -547,6 +593,7 @@ int main(void)
 		t_overdrop();
 		t_parse();
 		t_ce();
+		t_short();
 		t_pacer(100);
 		t_pacer(1000);
 		t_pacer(12345);
