@@ -1903,7 +1903,7 @@ static u32 ring_at(u32 p, u32 crx, u32 used)
 /* sta_ring(): a full ring holds the stations at its port, and only these */
 static void t_ring(void)
 {
-	u32 a, b, c, i, bad = 0, full = 0, used = 0;
+	u32 a, b, c, i, bad = 0, full = 0, used = 0, tokens;
 
 	sim_init(0, 0);
 	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
@@ -1935,6 +1935,20 @@ static void t_ring(void)
 	CHECK(ring_at(0, 4, RING_N - 2) && SL.ring[0].max == RING_N - 1, "a nearly full ring lets go");
 	ring_at(0, 900, 300);
 	CHECK(!ring_at(0, 0, RING_N - 1), "indices set back: held for good");
+	/* a reset sets the DMA index back first: a look in between finds any number, and then they are equal */
+	ring_at(0, 0, 900);
+	CHECK(ring_at(0, 0, RING_N - 1), "a full ring lets go while the port is up");
+	tokens = page[STA_TOKENS];
+	page[STA_TOKENS] = 0;
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	CHECK(!ring_at(0, 0, RING_N - 1), "reset while the ring was full: held for good");
+	ring_at(0, 0, 900);
+	CHECK(!ring_at(0, 0, RING_N - 1), "a look between the two indices: held for good");
+	page[STA_TOKENS] = tokens;
+	page[STA_STARTS]++;
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	CHECK(!ring_at(0, 0, RING_N - 1), "started again, no buffers yet: held");
+	CHECK(!ring_at(0, RING_N - 1, 0), "empty after the reset: held");
 
 	/* the time that it was full, with the look that finds it free */
 	sta_rings(&SL, 1, 0);

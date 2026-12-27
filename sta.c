@@ -434,15 +434,15 @@ void sta_rings(struct stas *l, u32 on, u32 count)
 /*
  * The frames for a port wait in the ring of its WDMA until WED has a token for them and the chip takes them. When it is
  * full, the PSE stops who sends to the port. An empty ring has its DMA index one ahead of the CPU index (measured), and
- * a full one has both the same. Should an empty one have that, too, in some state, e.g. after a reset of the chip, all
- * that goes there would wait for good. So it only counts as full when it was filling up before.
+ * a full one has both the same. An empty one has that, too, after a reset, until the driver gives it buffers, and all
+ * that goes there would wait for good. So it only counts as full when it was filling up before and the port is up.
  */
 void sta_ring(struct stas *l, u32 port, u32 crx, u32 drx, u32 now)
 {
 	struct ring *r = &l->ring[port];
 	u32 used = (drx - crx - 1) & (RING_N - 1);
 
-	if (used == RING_N - 1 && r->used < RING_N / 2)
+	if (used == RING_N - 1 && (r->used < RING_N / 2 || !l->port[port].up))
 		used = 0;
 	r->used = used;
 	if (used > r->max)
