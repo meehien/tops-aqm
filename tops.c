@@ -21,6 +21,7 @@
 #define RX_BASE(n)	TDMA(0x100 + 0x10 * (n))
 #define RX_CNT(n)	TDMA(0x104 + 0x10 * (n))
 #define RX_CRX(n)	TDMA(0x108 + 0x10 * (n))
+#define RX_DRX(n)	TDMA(0x10c + 0x10 * (n))
 #define GLO_CFG		TDMA(0x204)
 #define RST_IDX		TDMA(0x208)
 #define INT_STA		TDMA(0x220)
@@ -144,6 +145,19 @@ static inline u32 HDR(u32 id)
 }
 #define C_FREE(c)	(0x09818800u + 0x40u * (c))	/* free buffers of RX core c (it publishes them) */
 #define C_BACKLOG(d)	(0x09818900u + 0x40u * (d))	/* frames queued in scheduler d */
+/*
+ * Order. With all four RX rings in use the hardware fills them in turn, one frame each, so a frame's place in its ring
+ * is its number: frame n of a run lies in ring (C_RXFIRST + n) % NRX. Each RX core takes its two rings in that order,
+ * writes the number into the queue entry and publishes the number of the next frame it waits for (C_RXSEQ, after the
+ * queue heads); the schedulers take the lower number first, and only once the other core has got past it. start()
+ * sends frames of its own to find out which ring comes next (ring_turn()). C_ORDER 0: the rings are not filled in
+ * turn (one gets everything), or the turn broke later on (turn_check(), TURN_WAIT); they are read as they fill then.
+ */
+#define C_ORDER		0x09818980u
+#define C_RXFIRST	0x09818984u
+#define C_RXSLOT(n)	(0x09818990u + 4u * (n))	/* the first slot of ring n that is still to be filled */
+#define C_RXSEQ(c)	(0x098189c0u + 0x40u * (c))
+#define TURN_WAIT	(1000u * MHZ)			/* a frame whose turn it is comes within this time */
 static inline u32 ret_to(void)
 {
 	return *(volatile u32 *)C_FREE(0) <= *(volatile u32 *)C_FREE(1) ? 0u : 1u;
@@ -173,7 +187,13 @@ static inline u32 ret_to(void)
 #define RET_T(c, p)	IDX(20 + (c) * 4 + (p))
 #define NIDX		28
 #define QN		1024u
-#define RXQ(c, d)	(0x09820000u + ((c) * 2 + (d)) * 0x4000u)	/* 16-byte entries */
+/*
+ * RX queue entry, 16 bytes: w0 id 15:0, length 31:16; w1 flow 7:0, host 15:8, signature 31:16; w2 flags 7:0 (as in
+ * struct aqm_pkt), final port 11:8, the entry's QID 15:12, no AQM (LAN to LAN) 16, frame number 31:17; w3 TCP ack
+ */
+#define RXQ(c, d)	(0x09820000u + ((c) * 2 + (d)) * 0x4000u)
+#define E_BYP		(1u << 16)
+#define E_SEQ		17
 #define TXQ(d)		(0x09830000u + (d) * 0x2000u)			/* 8-byte entries */
 #define RETQ(c, p)	(0x09834000u + ((c) * 4 + (p)) * 0x1000u)	/* 4-byte entries, up to 0x0983bfff */
 #define STATS(c)	(0x0983c000u + (c) * 0x100u)
@@ -488,6 +508,16 @@ static u32 pad_frame(u32 id, u32 len)
 #define FREEL		((u16 *)(DTCM + 0x400))
 typedef char freel_fits[(0x400 + 2 * DNID <= 0x6800) ? 1 : -1];
 
+/* hand the queue entries written so far to the schedulers; num: the next frame this core waits for (C_RXSEQ) */
+static inline void rx_publish(u32 c, const u32 *qh, u32 num)
+{
+	memw();
+	wrp(RXQ_H(c, 0), qh[0]);
+	wrp(RXQ_H(c, 1), qh[1]);
+	memw();
+	wrp(C_RXSEQ(c), num);
+}
+
 static void rx_core(u32 c, u32 *wl)
 {
 	struct pool *pl = POOL;
@@ -498,11 +528,17 @@ static void rx_core(u32 c, u32 *wl)
 	u32 frames = 0, bytes = 0, up = 0, down = 0, big = 0, qfull = 0, nofree = 0, nonip = 0, loops = 0, pack = 0;
 	u32 w4s[2] = { 0, 0 }, w7s[2] = { 0, 0 }, w5u = 0, w6u = 0, w2u = 0, w3u = 0, hperr = 0, stale = 0, stalefix = 0;
 	u32 padded = 0;
+	u32 seq[2], turn, late = 0, t_late = 0;		/* number of the next frame in each ring, and whose turn it is */
 
 	/* the management core posted ids base + k * RXN + i in ring 2c + k (start()) */
 	for (k = 0; k < 2; k++)
 		for (id = 0; id < RXN; id++)
 			rxid[k][id] = base + k * RXN + id;
+	for (k = 0; k < 2; k++) {
+		next[k] = rd(C_RXSLOT(2 * c + k));
+		seq[k] = (2 * c + k - rd(C_RXFIRST)) % NRX;
+	}
+	turn = seq[1] < seq[0];
 	for (id = base + 2 * RXN; id < end; id++)
 		freel[nf++] = id;
 	wr(C_FREE(c), nf);
@@ -524,16 +560,36 @@ static void rx_core(u32 c, u32 *wl)
 			}
 			wr(RET_T(c, p), rt[p]);
 		}
-		for (k = 0; k < 2; k++) {
-			u32 ring = 2 * c + k, n = 0, last = 0;
+		{
+			u32 order = rd(C_ORDER), n, took[2] = { 0, 0 };
 
-			while (n < 16) {
-				u32 d = RXRING(ring) + next[k] * 32, w1 = rd(d + 4), w2, w3, buf, len, dest, dir, e, byp;
+			for (n = 0; n < 16; n++) {
+				u32 d, w1, w2, w3, buf, len, dest, dir, e, byp;
 				struct frame f;
 				struct meta m;
 
-				if (!(w1 & D_DDONE))
-					break;
+				k = turn;
+				d = RXRING(2 * c + k) + next[k] * 32;
+				w1 = rd(d + 4);
+				if (!(w1 & D_DDONE)) {
+					k ^= 1;
+					d = RXRING(2 * c + k) + next[k] * 32;
+					w1 = rd(d + 4);
+					if (!(w1 & D_DDONE)) {
+						late = 0;
+						break;
+					}
+					if (order) {	/* the ring after it has its frame: this one comes any moment */
+						if (!late) {
+							late = 1;
+							t_late = ccount();
+						} else if (ccount() - t_late > TURN_WAIT) {
+							wr(C_ORDER, 0);
+						}
+						break;
+					}
+				}
+				late = 0;
 				memw();
 				buf = rdp(d);
 				len = D_GETLEN(w1);
@@ -602,8 +658,9 @@ static void rx_core(u32 c, u32 *wl)
 					e = RXQ(c, dir) + (qh[dir] % QN) * 16;
 					wrp(e, id | (len << 16));
 					wrp(e + 4, m.flow | ((u32)m.host << 8) | ((u32)m.sig << 16));
-					wrp(e + 8, m.flags | ((u32)m.l3 << 8) | (dest << 16) | (((w3 >> 8) & 0xf) << 20) |
-						   (byp ? 1u << 24 : 0));
+					/* the IP header's offset (14, 18 or 22) in flags 7:6, for the scheduler's CE marks */
+					wrp(e + 8, m.flags | (m.l3 ? ((m.l3 - 14u) / 4) << 6 : 0) | (dest << 8) |
+						   (((w3 >> 8) & 0xf) << 12) | (byp ? E_BYP : 0) | (seq[k] << E_SEQ));
 					wrp(e + 12, m.ack);
 					qh[dir]++;
 					if (dir)
@@ -624,14 +681,22 @@ static void rx_core(u32 c, u32 *wl)
 					rxid[k][next[k]] = id;
 					post_rx(d, PKT(id));
 				}
-				last = next[k];
 				next[k] = (next[k] + 1) % RXN;
-				n++;
+				seq[k] += NRX;
+				took[k] = 1;
+				turn = k ^ 1;
+				/*
+				 * not only at the end of the round: the scheduler holds the other core's frames back until
+				 * this core is past them, and with whole rounds the two cores end up working in turns
+				 */
+				if (n & 1)
+					rx_publish(c, qh, seq[turn]);
 			}
-			if (n) {
-				memw();
-				wr(RX_CRX(ring), last);
-			}
+			for (k = 0; k < 2; k++)
+				if (took[k]) {
+					memw();
+					wr(RX_CRX(2 * c + k), (next[k] - 1) % RXN);
+				}
 		}
 		/*
 		 * one pool: when the other RX core runs short (its rings get the traffic), hand over everything above
@@ -654,9 +719,7 @@ static void rx_core(u32 c, u32 *wl)
 				wr(RET_H(c ^ 1, 3), gh);
 			}
 		}
-		memw();
-		wr(RXQ_H(c, 0), qh[0]);
-		wr(RXQ_H(c, 1), qh[1]);
+		rx_publish(c, qh, seq[turn]);
 		wr(C_FREE(c), nf);
 		if (!(loops & 1023)) {
 			wr(st + 4 * S_RX_FRAMES, frames);
@@ -758,6 +821,12 @@ static void on_drop(void *ctx, u32 id, u32 reason)
 	wr(RET_H(o, s->p), s->rh[o]);
 }
 
+/* which RX core got the older frame, from word 2 of their entries (15-bit numbers in the top bits, they wrap) */
+static inline u32 came_first(u32 a, u32 b)
+{
+	return (s32)((b >> E_SEQ << E_SEQ) - (a >> E_SEQ << E_SEQ)) < 0;
+}
+
 /* scheduler core: d = 0 upload, 1 download */
 static void sched_core(u32 core, u32 d, u32 *wl)
 {
@@ -765,7 +834,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	struct aqm_cfg *ac = ACFG;
 	struct sctx sc;
 	u32 st = STATS(core), rt[2] = { 0, 0 }, th = 0, tt = 0, c, k, loops = 0, pacewait = 0, txqfull = 0, byp = 0;
-	u32 hperr = 0;
+	u32 hperr = 0, nxt[2], upto[2], h[2], order, got, waits = 0, t_wait = 0;
 	u32 rate = d ? CFG->rate_down : CFG->rate_up, oh = CFG->overhead, epoch = rd(C_EPOCH);
 	struct pacer pc;
 	u8 qids[16];
@@ -815,53 +884,77 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		wdt_kick(core, wl);
 		/* one pool for both directions: this one may use what the other does not hold (at least 64) */
 		ac->cap = CFG->cap > ob + 64 ? CFG->cap - ob : 64;
-		/* frames from both RX cores */
+		/*
+		 * frames from both RX cores, in the order in which they came (C_ORDER). nxt: word 2 of each queue's next
+		 * entry; for an empty queue the number that core has got to, read before the queue heads
+		 */
+		nxt[0] = rd(C_RXSEQ(0)) << E_SEQ;
+		nxt[1] = rd(C_RXSEQ(1)) << E_SEQ;
+		h[0] = rd(RXQ_H(0, d));
+		h[1] = rd(RXQ_H(1, d));
+		order = rd(C_ORDER);
+		memw();
 		for (c = 0; c < 2; c++) {
-			u32 h = rd(RXQ_H(c, d));
+			upto[c] = nxt[c];
+			if (rt[c] != h[c])
+				nxt[c] = rdp(RXQ(c, d) + (rt[c] % QN) * 16 + 8);
+		}
+		for (got = 0;; got++) {
+			u32 e, w0, w1, w2, ack, id, tx, qid;
+			struct aqm_pkt *p;
 
-			memw();
-			while (rt[c] != h) {
-				u32 e = RXQ(c, d) + (rt[c] % QN) * 16, w0 = rdp(e), w1 = rdp(e + 4), w2 = rdp(e + 8), id;
-				u32 dest = (w2 >> 16) & 0xf, qid = qids[dest], l3 = (w2 >> 8) & 0xff;
-				struct aqm_pkt *p;
+			c = order ? came_first(nxt[0], nxt[1]) : rt[0] == h[0];
+			if (rt[c] == h[c])	/* nothing left, or the core with the next frame is not done with it */
+				break;
+			e = RXQ(c, d) + (rt[c] % QN) * 16;
+			w0 = rdp(e);
+			w1 = rdp(e + 4);
+			w2 = nxt[c];
+			ack = rdp(e + 12);
+			rt[c]++;
+			nxt[c] = rt[c] != h[c] ? rdp(RXQ(c, d) + (rt[c] % QN) * 16 + 8) : upto[c];
+			id = w0 & 0xffff;
+			if (id >= q->npkt)	/* not one of ours: never touch a record for it */
+				continue;
+			tx = (w2 >> 8) & 0xff;		/* final port, the entry's QID */
+			qid = qids[tx & 0xf];
+			if (qid != 0xff)
+				tx = (tx & 0xf) | (qid & 0xf) << 4;
+			if (w2 & E_BYP) {
+				/* LAN to LAN: straight to TX, no queue management, no pacing */
+				if (th - tt >= QN - 1)
+					tt = rd(TXQ_T(d));
+				if (th - tt >= QN - 1) {
+					on_drop(&sc, id, DR_OVER);
+				} else {
+					u32 e2 = TXQ(d) + (th % QN) * 8;
 
-				id = w0 & 0xffff;
-				if (id >= q->npkt) {	/* not one of ours: never touch a record for it */
-					rt[c]++;
-					continue;
+					wr(e2, w0);
+					wr(e2 + 4, tx);
+					th++;
+					memw();
+					wr(TXQ_H(d), th);
 				}
-				if (w2 & (1u << 24)) {
-					/* LAN to LAN: straight to TX, no queue management, no pacing */
-					if (th - tt >= QN - 1)
-						tt = rd(TXQ_T(d));
-					if (th - tt >= QN - 1) {
-						on_drop(&sc, id, DR_OVER);
-					} else {
-						u32 e2 = TXQ(d) + (th % QN) * 8;
-
-						wr(e2, id | ((w0 >> 16) << 16));
-						wr(e2 + 4, dest | ((qid == 0xff ? (w2 >> 20) & 0xf : qid & 0xf) << 4));
-						th++;
-						memw();
-						wr(TXQ_H(d), th);
-					}
-					byp++;
-					rt[c]++;
-					continue;
-				}
-				p = QP(q, id);
-				p->len = w0 >> 16;
-				p->flags = (w2 & (PF_ECN | PF_V6 | PF_PACK)) | (l3 >= 14 && l3 <= 26 ?
-					   ((l3 - 14) / 4) << 6 : 0);
-				p->ack = rdp(e + 12);
-				p->sig = w1 >> 16;
-				p->tx = dest | ((qid == 0xff ? (w2 >> 20) & 0xf : qid & 0xf) << 4);
-				if (!l3)
-					p->flags &= ~(PF_ECN | PF_PACK);
-				aqm_enqueue(q, id, w1 & 0xff, (w1 >> 8) & 0xff, now);
-				rt[c]++;
+				byp++;
+				continue;
 			}
-			wr(RXQ_T(c, d), rt[c]);
+			p = QP(q, id);
+			p->len = w0 >> 16;
+			p->flags = w2;
+			p->ack = ack;
+			p->sig = w1 >> 16;
+			p->tx = tx;
+			aqm_enqueue(q, id, w1 & 0xff, (w1 >> 8) & 0xff, now);
+		}
+		wr(RXQ_T(0, d), rt[0]);
+		wr(RXQ_T(1, d), rt[1]);
+		if (got || rt[c ^ 1] == h[c ^ 1]) {
+			waits = 0;
+		} else if (!waits) {
+			waits = 1;
+			t_wait = now;
+		} else if (now - t_wait > TURN_WAIT) {	/* the other core waits for a frame that never came */
+			wr(C_ORDER, 0);
 		}
 		pacer_tick(&pc, now);
 		while (q->st.backlog && pacer_may_send(&pc)) {
@@ -1056,12 +1149,14 @@ struct mstate {
 	u32 recov, lost, failed;
 	u32 hb_stopped;		/* test (command 0x25): the heartbeat stops, the host supervisor must restart us */
 	u32 wdt_last;		/* last watchdog reload */
+	u32 turn_first, turn_slot[NRX], turn_bad;	/* ring_turn(), turn_check() */
 	u32 txid[TXN];
 };
 /* read by the host (debugfs mem 0x300000 words 126/127): heartbeat about every millisecond, TX recoveries */
 #define HB_WORD		126
 #define RECOV_WORD	127
 #define MS	((struct mstate *)(DTCM + 0x200))
+typedef char mstate_fits[0x200 + sizeof(struct mstate) <= 0x6800 ? 1 : -1];
 
 static void defaults(void)
 {
@@ -1099,6 +1194,124 @@ static u32 all_ready(u32 want)
 		if (ccount() - t0 > 100000u * MHZ)
 			return 1;
 	}
+}
+
+/* before the RX cores run: take one frame out of the RX rings again; its length and ring, or 0: they are empty */
+static u32 ring_drop(u32 *slot, u32 *ring)
+{
+	u32 r, d, w1;
+
+	for (r = 0; r < NRX; r++) {
+		d = RXRING(r) + slot[r] * 32;
+		w1 = rd(d + 4);
+		if (!(w1 & D_DDONE))
+			continue;
+		memw();
+		post_rx(d, rd(d));
+		memw();
+		wr(RX_CRX(r), slot[r]);
+		slot[r] = (slot[r] + 1) % RXN;
+		*ring = r;
+		return D_GETLEN(w1);
+	}
+	return 0;
+}
+
+/*
+ * Which RX ring gets the next frame, and are they filled in turn at all? Frames straight to PSE port 10 (as in
+ * inject()), one after the other, before the RX cores run and before the host steers anything here, until four in a
+ * row came back in turn (C_ORDER 1), at most NTURN. Frames left in port 10's queue from before go first; one that
+ * still gets between starts the row again. It is told by its length, the only mark the management core sees in DRAM
+ * mode too, so the lengths differ from start to start. The frames are taken out of the rings, so the RX cores start
+ * behind them. 1: one did not come back.
+ */
+#define NTURN		12u
+
+static u32 ring_turn(void)
+{
+	struct mstate *m = MS;
+	u32 slot[NRX] = { 0, 0, 0, 0 }, n, r = 0, last = 0, row = 0, k, len, t0 = ccount(), tq = t0;
+	u32 mark = 128 + (t0 & 1023);
+
+	while (ccount() - tq < 1000u * MHZ && ccount() - t0 < 100000u * MHZ)
+		if (ring_drop(slot, &r) || (rd(PSE_OQ_TDMA) & 0xfff))
+			tq = ccount();
+	for (n = 0; n < NTURN && row < NRX; n++) {
+		u32 b = PKT(POOL->nbuf + n), td = TXRING + n * 32;
+
+		for (k = 0; k < 128; k += 4)
+			wr(b + k, 0);
+		wr(b, 0x00000002);		/* 02:00:00:00:00:00 */
+		wr(b + 4, 0xff020000);		/* 02:ff:00:00:00:00 */
+		wr(b + 12, 0x0000b588);		/* EtherType 0x88b5: local experiment */
+		wr(td, b);
+		wr(td + 8, 0);
+		wr(td + 12, 0);
+		wr(td + 16, 10u << 16);
+		wr(td + 20, 0);
+		wr(td + 24, 0);
+		wr(td + 28, 0);
+		memw();
+		wr(td + 4, D_LEN(mark + n) | D_LS0);
+		memw();
+		wr(TX_CTX, n + 1);
+		t0 = ccount();
+		while ((len = ring_drop(slot, &r)) != mark + n) {
+			if (len)
+				row = 0;
+			if (ccount() - t0 > 10000u * MHZ)
+				return 1;
+		}
+		row = row && r == (last + 1) % NRX ? row + 1 : 1;
+		last = r;
+	}
+	t0 = ccount();
+	while (!(rd(TXRING + (n - 1) * 32 + 4) & D_DDONE))
+		if (ccount() - t0 > 10000u * MHZ)
+			return 1;
+	m->ctx = m->done = n;
+	for (r = 0; r < NRX; r++)
+		wr(C_RXSLOT(r), slot[r]);
+	m->turn_first = (last + 1) % NRX;
+	for (r = 0; r < NRX; r++)
+		m->turn_slot[r] = slot[r];
+	m->turn_bad = 0;
+	wr(C_RXFIRST, m->turn_first);
+	wr(C_RXSEQ(0), 0);
+	wr(C_RXSEQ(1), 0);
+	wr(C_ORDER, row == NRX);
+	return 0;
+}
+
+/*
+ * Are the RX rings still filled in turn? Counted from the start, a ring has as many frames as the one after it in the
+ * turn, or one more. Read against the turn, so that frames that arrive meanwhile can only make a difference larger,
+ * and the first ring also before the last, which can only make it smaller. A ring left out, or two places for one
+ * frame, shows in most looks from then on, but not in all (all rings equal looks right again), so a look that is
+ * right only takes back a quarter of one that is not.
+ */
+#define TURN_BAD	64u
+
+static void turn_check(void)
+{
+	struct mstate *m = MS;
+	u32 k, r, was, has, bad = 0;
+
+	if (!rd(C_ORDER))
+		return;
+	r = m->turn_first;
+	has = (rd(RX_DRX(r)) - m->turn_slot[r]) % RXN;
+	for (k = NRX; k-- > 0;) {
+		was = has;
+		r = (m->turn_first + k) % NRX;
+		has = (rd(RX_DRX(r)) - m->turn_slot[r]) % RXN;
+		/* the first ring, read first, against the last: 0 or 1 ahead, or behind if frames came; else see above */
+		if (k == NRX - 1 ? (was - has) % RXN - 2 < RXN / 2 - 2 : (has - was) % RXN >= RXN / 2)
+			bad = 1;
+	}
+	m->turn_bad = bad ? m->turn_bad + 4 : m->turn_bad - !!m->turn_bad;
+	if (m->turn_bad >= TURN_BAD)
+		wr(C_ORDER, 0);
 }
 
 static u32 start(void)
@@ -1188,6 +1401,10 @@ static u32 start(void)
 	m->injected = 0;
 	m->recov = m->lost = m->failed = 0;
 	m->last_dtx = 0;
+	if (ring_turn()) {
+		tdma_stop();
+		return 0x400;
+	}
 	m->stall_t0 = ccount();
 	wr(C_GO, 1);
 	memw();
@@ -1426,6 +1643,7 @@ static u32 stop(void)
 		if (ccount() - tq > 10000u * MHZ || ccount() - t0 > 1000000u * MHZ)
 			break;
 	}
+	wr(C_ORDER, 0);				/* one RX core may stop before the other: do not wait for its frames */
 	wr(C_STOP, 1);				/* RX cores stop */
 	memw();
 	t0 = ccount();
@@ -1552,7 +1770,7 @@ static void stats(void)
 	u32 c, k;
 
 	OUTW[0] = 0x4d514154;
-	OUTW[1] = m->running;
+	OUTW[1] = m->running | (rd(C_ORDER) & 1) << 8;	/* bit 8: the RX rings are read in the order of arrival */
 	OUTW[2] = CFG->wan_port;
 	OUTW[3] = CFG->rate_up;
 	OUTW[4] = CFG->rate_down;
@@ -1654,6 +1872,7 @@ void tops_main(void)
 	wr(C_GO, 0);
 	wr(C_STOP, 0);
 	wr(C_EPOCH, 0);
+	wr(C_ORDER, 0);
 	defaults();
 	memw();
 	to_host(0, 1, prid());		/* INIT_DONE */
@@ -1672,6 +1891,8 @@ void tops_main(void)
 		if (m->running) {
 			tx_pass();
 			tx_check();
+			if (!(m->loops & 255))
+				turn_check();
 		}
 		if (rd(FROM_AP_SET)) {
 			u32 cmd = rd(FROM_AP_MSG + 4), arg = rd(FROM_AP_MSG + 8), ret;

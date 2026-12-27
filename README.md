@@ -117,6 +117,10 @@ descriptor. Wi-Fi (WDMA) and MTK-tagged GDM
 ports get their PSE info words back from RX (command 0x1a). This is what lets offloaded Wi-Fi flows go through the
 AQM as well.
 
+The hardware fills the four RX rings in turn, and two cores empty them. The RX cores number the frames by their place in
+the rings and the schedulers take them by number, so a flow stays in order. If the turn ever breaks, the program goes
+on without this. Bit 8 of statistics word 1 shows whether the order is kept.
+
 ### Host commands
 
 mtk-npu sends these to the management core. The reply is 0x300 + cmd.
@@ -132,7 +136,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
 | 0x18 | cap: frames both directions may queue |
 | 0x1a / 0x1b | info ports (default 0x2302) / bits of RX word 4 handed back to them |
 | 0x1c | DRAM chunk: page aligned address below 4 GiB \| index 0 or 1, address 0 removes it |
-| 0x20 | start: TDMA set-up, cores run, then TOPS LIVE to the host |
+| 0x20 | start: TDMA set-up, a few frames of its own to find the ring that is next (reply 0x400 if one is lost), cores run, then TOPS LIVE to the host |
 | 0x21 | stop: drain port 10, send what is queued, TDMA off |
 | 0x22 | statistics into the management core's DTCM (words 0-127, listed in tops.c) |
 | 0x23 | test: inject frames to port 10 (closed loop) |
