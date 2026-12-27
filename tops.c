@@ -1113,6 +1113,7 @@ static u32 tdma_stop(void)
 	err |= wait_clear(WRBK_TX, WRBK_BUSY, 10000) << 4;
 	err |= wait_clear(WRBK_RX, WRBK_BUSY, 10000) << 5;
 	clrb(GLO_CFG, 1u << 24);	/* LB_MODE */
+	clrb(TDMA_RX_CFG, 1u << 6);	/* back to the reset value: a program that serves ring 0 alone may come next */
 	memw();
 	return err;
 }
