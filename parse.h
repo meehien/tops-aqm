@@ -221,14 +221,14 @@ static inline void set_ce(u32 base, u32 l3, u32 v6)
 }
 
 /* does the IPv4 total length fit the frame length? Up to the Ethernet minimum a frame may be longer than its packet */
-static inline u32 head_fits(u32 h, u32 len)
+static inline u32 head_fits(struct frame *f)
 {
-	u32 w3 = rdw(h + 12), w4 = rdw(h + 16), tot;
+	u32 w3 = fw(f, 3), w4 = fw(f, 4), tot;		/* classify() needs them too */
 
 	if ((w3 & 0xffff) != 0x0008)		/* EtherType bytes 12-13 not 0x0800 */
 		return 1;
 	tot = ((w4 & 0xff) << 8) | ((w4 >> 8) & 0xff);
-	return tot + 14 == len || (len <= MINTX && tot + 14 < len);
+	return tot + 14 == f->len || (f->len <= MINTX && tot + 14 < f->len);
 }
 
 /* zeros from byte len up to MINTX of the frame at base */

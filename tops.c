@@ -208,9 +208,8 @@ static inline u32 ret_to(void)
 			 RETQ(c, p) + ((n) % QN) * 4u)
 #define RXINFO_L2(id)	(0x0983c800u + ((id) < NPKTBUF ? (id) : 0) * 20u)	/* 682 buffers: up to 0x0983fd48 */
 #define RXINFO(id)	(POOL->dram ? DINFO + ((id) & (DNID - 1)) * 20u : RXINFO_L2(id))	/* w2, w4, w5, w6, w7 */
-#define INFO_PORT(p)	(CFG->info_ports & (1u << (p)))
-#define S_RX_INFO	16	/* words 16-20 of STATS(c): RX w2, w4, w5, w6, w7 of the last frame for an info port */
-#define S_RX_W2UP	21	/* RX words 2 and 3 of the last upload frame (where tops_entry shows) */
+#define S_RX_INFO	16	/* words 16-20 of STATS(c): RX w2, w4, w5, w6, w7 of a recent frame for an info port */
+#define S_RX_W2UP	21	/* RX words 2 and 3 of the same upload frame (where tops_entry shows) */
 #define S_RX_W3UP	22
 #define S_RX_HPERR	23	/* DRAM mode: head copies (HPDMA) not done in time: frame dropped */
 #define S_RX_LATE	24	/* frames that arrived after the stop: dropped, buffer posted again */
@@ -442,7 +441,7 @@ static inline void post_rx(u32 d, u32 buf)
 #define S_RX_NONIP	7
 #define S_RX_LOOPS	8
 #define S_RX_PACK	9
-#define S_RX_W4UP	10	/* RX words 4-7 of the last upload frame and word 4 of the last download frame */
+#define S_RX_W4UP	10	/* RX words 4-7 of a recent upload frame (every 64th) and word 4 of a download frame */
 #define S_RX_W4DN	11
 #define S_RX_W7UP	12
 #define S_RX_W5UP	13
@@ -485,16 +484,17 @@ static void wait_go(u32 core, u32 *wl)
  * against a copy that runs ahead of the frame's data in DRAM (the TDMA's DDONE in L2 before its data in DRAM), which
  * the write-back of a mark would turn into a broken frame; it has not found one in about 10 M frames. 0: copied.
  */
-static u32 head_get(u32 id, u32 len, u32 *stale, u32 *fixed)
+static inline u32 head_get(u32 id, struct frame *f, u32 *stale, u32 *fixed)
 {
-	if (hp_copy(PKT(id), HDR(id), HDRLEN))
+	if (hp_copy(PKT(id), f->base, HDRLEN))
 		return 1;
-	if (head_fits(HDR(id), len))
+	if (head_fits(f))
 		return 0;
 	(*stale)++;
-	if (hp_copy(PKT(id), HDR(id), HDRLEN))
+	f->have = 0;
+	if (hp_copy(PKT(id), f->base, HDRLEN))
 		return 1;
-	if (head_fits(HDR(id), len))
+	if (head_fits(f))
 		(*fixed)++;
 	return 0;
 }
@@ -555,8 +555,11 @@ static void rx_core(u32 c, u32 *wl)
 		for (p = 0; p < 4; p++) {
 			u32 h = rd(RET_H(c, p));
 
+			if (rt[p] == h)
+				continue;
+			memw();
 			while (rt[p] != h) {
-				u32 r = rd(RETE(c, p, rt[p]));
+				u32 r = rdp(RETE(c, p, rt[p]));
 
 				if (r < pl->nbuf + NINJ && nf < DNID)
 					freel[nf++] = r;
@@ -565,7 +568,7 @@ static void rx_core(u32 c, u32 *wl)
 			wr(RET_T(c, p), rt[p]);
 		}
 		{
-			u32 order = rd(C_ORDER), n, took[2] = { 0, 0 };
+			u32 order = rd(C_ORDER), info = CFG->info_ports, n, took[2] = { 0, 0 };
 
 			for (n = 0; n < 16; n++) {
 				u32 d, w1, w2, w3, buf, len, dest, dir, e, byp;
@@ -607,6 +610,9 @@ static void rx_core(u32 c, u32 *wl)
 				 * anything else (LAN to LAN) goes through unpaced, without AQM (download core)
 				 */
 				dir = dest == wan ? 0 : 1;
+				f.base = HDR(id);
+				f.len = len;
+				f.have = 0;
 				byp = dest != wan && ((rdp(d + 16) >> 16) & 0xf) != wan;
 				if (!(w1 & D_LS0) || len > BUFSZ || len < MINRX) {
 					big++;
@@ -618,20 +624,18 @@ static void rx_core(u32 c, u32 *wl)
 				} else if (!nf) {
 					nofree++;
 					post_rx(d, buf);
-				} else if (pl->dram && head_get(id, len, &stale, &stalefix)) {
+				} else if (pl->dram && head_get(id, &f, &stale, &stalefix)) {
 					hperr++;		/* the head did not arrive: frame dropped */
 					post_rx(d, buf);
 				} else if (len < MINTX && pad_frame(id, len)) {
 					hperr++;		/* the padding did not arrive: frame dropped */
 					post_rx(d, buf);
 				} else {
-					if (len < MINTX) {
+					if (len < MINTX) {	/* the words kept in f so far lie before the padding */
 						len = MINTX;
+						f.len = len;
 						padded++;
 					}
-					f.base = HDR(id);
-					f.len = len;
-					f.have = 0;
 					{
 						/*
 						 * the device the kernel stamped into the entry (tops_entry, 2-63), in RX w2 5:0:
@@ -645,7 +649,7 @@ static void rx_core(u32 c, u32 *wl)
 						nonip++;
 					if (m.flags & PF_PACK)
 						pack++;
-					if (INFO_PORT(dest)) {
+					if (info & (1u << dest)) {
 						u32 w4 = rdp(d + 16), w5 = rdp(d + 20), w6 = rdp(d + 24), w7 = rdp(d + 28);
 
 						wrp(RXINFO(id), w2);
@@ -653,11 +657,13 @@ static void rx_core(u32 c, u32 *wl)
 						wrp(RXINFO(id) + 8, w5);
 						wrp(RXINFO(id) + 12, w6);
 						wrp(RXINFO(id) + 16, w7);
-						wrp(st + 4 * S_RX_INFO, w2);
-						wrp(st + 4 * (S_RX_INFO + 1), w4);
-						wrp(st + 4 * (S_RX_INFO + 2), w5);
-						wrp(st + 4 * (S_RX_INFO + 3), w6);
-						wrp(st + 4 * (S_RX_INFO + 4), w7);
+						if (!(frames & 63)) {	/* for a look from the host, not for every frame */
+							wrp(st + 4 * S_RX_INFO, w2);
+							wrp(st + 4 * (S_RX_INFO + 1), w4);
+							wrp(st + 4 * (S_RX_INFO + 2), w5);
+							wrp(st + 4 * (S_RX_INFO + 3), w6);
+							wrp(st + 4 * (S_RX_INFO + 4), w7);
+						}
 					}
 					e = RXQ(c, dir) + (qh[dir] % QN) * 16;
 					wrp(e, id | (len << 16));
@@ -668,18 +674,20 @@ static void rx_core(u32 c, u32 *wl)
 					if (m.flags & PF_PACK)
 						wrp(e + 12, m.ack);
 					qh[dir]++;
+					if (!((dir ? down : up) & 63)) {
+						w4s[dir] = rdp(d + 16);
+						w7s[dir] = rdp(d + 28);
+						if (!dir) {
+							w5u = rdp(d + 20);
+							w6u = rdp(d + 24);
+							w2u = w2;
+							w3u = w3;
+						}
+					}
 					if (dir)
 						down++;
 					else
 						up++;
-					w4s[dir] = rdp(d + 16);
-					w7s[dir] = rdp(d + 28);
-					if (!dir) {
-						w5u = rdp(d + 20);
-						w6u = rdp(d + 24);
-						w2u = w2;
-						w3u = w3;
-					}
 					frames++;
 					bytes += len;
 					id = freel[--nf];
