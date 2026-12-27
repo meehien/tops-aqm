@@ -268,6 +268,25 @@ static inline void wr(u32 a, u32 v)
 }
 
 /*
+ * gcc puts a memw before every volatile access, so rd() and wr() wait until all earlier writes have arrived: tens of
+ * cycles each on L2 or the packet SRAM. These two do not wait. For runs of accesses whose order among themselves does
+ * not matter; a memw() (or the one in the next rd()/wr()) must stand before the word that hands the data over, and
+ * between the read of that word and the reads of the data.
+ */
+static inline u32 rdp(u32 a)
+{
+	u32 v;
+
+	__asm__ volatile("l32i %0, %1, 0" : "=a"(v) : "a"(a));
+	return v;
+}
+
+static inline void wrp(u32 a, u32 v)
+{
+	__asm__ volatile("s32i %0, %1, 0" : : "a"(v), "a"(a));
+}
+
+/*
  * NPU watchdog of each core (mtk-npu TOP_WDT_MODE 0x09112000, CLUST_WDT_MODE(x) 0x09612000 + 0x100 * x, mode 0x2d):
  * +0x18 counts down at 26 MHz, from 0xffffffff after a core reset (165 s). Writing 0x1971 to +0x08 reloads it to
  * about 0x07ff0000 (5.2 s; measured on an R4). If it runs out, mtk-npu's IRQ stops the AQM and restarts the
@@ -376,15 +395,15 @@ static inline void clrb(u32 reg, u32 m) { wr(reg, rd(reg) & ~m); }
 
 static inline void post_rx(u32 d, u32 buf)
 {
-	wr(d, buf);
-	wr(d + 8, 0);
-	wr(d + 12, 0);
-	wr(d + 16, 0);
-	wr(d + 20, 0);
-	wr(d + 24, 0);
-	wr(d + 28, 0);
+	wrp(d, buf);
+	wrp(d + 8, 0);
+	wrp(d + 12, 0);
+	wrp(d + 16, 0);
+	wrp(d + 20, 0);
+	wrp(d + 24, 0);
+	wrp(d + 28, 0);
 	memw();
-	wr(d + 4, D_LEN(BUFSZ));
+	wrp(d + 4, D_LEN(BUFSZ));	/* the caller's memw() stands before the CPU index */
 }
 
 /* --- statistics words (STATS(core), copied to the management core's DTCM by command 0x22) ---------------------- */
@@ -514,10 +533,11 @@ static void rx_core(u32 c, u32 *wl)
 
 				if (!(w1 & D_DDONE))
 					break;
-				buf = rd(d);
+				memw();
+				buf = rdp(d);
 				len = D_GETLEN(w1);
-				w2 = rd(d + 8);
-				w3 = rd(d + 12);
+				w2 = rdp(d + 8);
+				w3 = rdp(d + 12);
 				id = rxid[k][next[k]];
 				dest = (w2 >> 8) & 0xf;
 				/*
@@ -526,7 +546,7 @@ static void rx_core(u32 c, u32 *wl)
 				 * anything else (LAN to LAN) goes through unpaced, without AQM (download core)
 				 */
 				dir = dest == wan ? 0 : 1;
-				byp = dest != wan && ((rd(d + 16) >> 16) & 0xf) != wan;
+				byp = dest != wan && ((rdp(d + 16) >> 16) & 0xf) != wan;
 				if (!(w1 & D_LS0) || len > BUFSZ || len < MINRX) {
 					big++;
 					post_rx(d, buf);		/* the same buffer again: frame dropped */
@@ -565,35 +585,35 @@ static void rx_core(u32 c, u32 *wl)
 					if (m.flags & PF_PACK)
 						pack++;
 					if (INFO_PORT(dest)) {
-						u32 w4 = rd(d + 16), w5 = rd(d + 20), w6 = rd(d + 24), w7 = rd(d + 28);
+						u32 w4 = rdp(d + 16), w5 = rdp(d + 20), w6 = rdp(d + 24), w7 = rdp(d + 28);
 
-						wr(RXINFO(id), w2);
-						wr(RXINFO(id) + 4, w4);
-						wr(RXINFO(id) + 8, w5);
-						wr(RXINFO(id) + 12, w6);
-						wr(RXINFO(id) + 16, w7);
-						wr(st + 4 * S_RX_INFO, w2);
-						wr(st + 4 * (S_RX_INFO + 1), w4);
-						wr(st + 4 * (S_RX_INFO + 2), w5);
-						wr(st + 4 * (S_RX_INFO + 3), w6);
-						wr(st + 4 * (S_RX_INFO + 4), w7);
+						wrp(RXINFO(id), w2);
+						wrp(RXINFO(id) + 4, w4);
+						wrp(RXINFO(id) + 8, w5);
+						wrp(RXINFO(id) + 12, w6);
+						wrp(RXINFO(id) + 16, w7);
+						wrp(st + 4 * S_RX_INFO, w2);
+						wrp(st + 4 * (S_RX_INFO + 1), w4);
+						wrp(st + 4 * (S_RX_INFO + 2), w5);
+						wrp(st + 4 * (S_RX_INFO + 3), w6);
+						wrp(st + 4 * (S_RX_INFO + 4), w7);
 					}
 					e = RXQ(c, dir) + (qh[dir] % QN) * 16;
-					wr(e, id | (len << 16));
-					wr(e + 4, m.flow | ((u32)m.host << 8) | ((u32)m.sig << 16));
-					wr(e + 8, m.flags | ((u32)m.l3 << 8) | (dest << 16) | (((w3 >> 8) & 0xf) << 20) |
-						  (byp ? 1u << 24 : 0));
-					wr(e + 12, m.ack);
+					wrp(e, id | (len << 16));
+					wrp(e + 4, m.flow | ((u32)m.host << 8) | ((u32)m.sig << 16));
+					wrp(e + 8, m.flags | ((u32)m.l3 << 8) | (dest << 16) | (((w3 >> 8) & 0xf) << 20) |
+						   (byp ? 1u << 24 : 0));
+					wrp(e + 12, m.ack);
 					qh[dir]++;
 					if (dir)
 						down++;
 					else
 						up++;
-					w4s[dir] = rd(d + 16);
-					w7s[dir] = rd(d + 28);
+					w4s[dir] = rdp(d + 16);
+					w7s[dir] = rdp(d + 28);
 					if (!dir) {
-						w5u = rd(d + 20);
-						w6u = rd(d + 24);
+						w5u = rdp(d + 20);
+						w6u = rdp(d + 24);
 						w2u = w2;
 						w3u = w3;
 					}
@@ -747,7 +767,10 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	u32 hperr = 0;
 	u32 rate = d ? CFG->rate_down : CFG->rate_up, oh = CFG->overhead, epoch = rd(C_EPOCH);
 	struct pacer pc;
+	u8 qids[16];
 
+	for (k = 0; k < 16; k++)		/* the configuration changes only while the cores are stopped */
+		qids[k] = CFG->qid[k];
 	{
 		/*
 		 * the queue holds at most the pool (cap frames), which with pacing is cap * 1538 * 8 bits / rate of
@@ -795,9 +818,10 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		for (c = 0; c < 2; c++) {
 			u32 h = rd(RXQ_H(c, d));
 
+			memw();
 			while (rt[c] != h) {
-				u32 e = RXQ(c, d) + (rt[c] % QN) * 16, w0 = rd(e), w1 = rd(e + 4), w2 = rd(e + 8), id;
-				u32 dest = (w2 >> 16) & 0xf, qid = CFG->qid[dest], l3 = (w2 >> 8) & 0xff;
+				u32 e = RXQ(c, d) + (rt[c] % QN) * 16, w0 = rdp(e), w1 = rdp(e + 4), w2 = rdp(e + 8), id;
+				u32 dest = (w2 >> 16) & 0xf, qid = qids[dest], l3 = (w2 >> 8) & 0xff;
 				struct aqm_pkt *p;
 
 				id = w0 & 0xffff;
@@ -828,7 +852,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 				p->len = w0 >> 16;
 				p->flags = (w2 & (PF_ECN | PF_V6 | PF_PACK)) | (l3 >= 14 && l3 <= 26 ?
 					   ((l3 - 14) / 4) << 6 : 0);
-				p->ack = rd(e + 12);
+				p->ack = rdp(e + 12);
 				p->sig = w1 >> 16;
 				p->tx = dest | ((qid == 0xff ? (w2 >> 20) & 0xf : qid & 0xf) << 4);
 				if (!l3)
@@ -859,8 +883,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 					hperr++;
 			}
 			e = TXQ(d) + (th % QN) * 8;
-			wr(e, id | ((u32)QP(q, id)->len << 16));
-			wr(e + 4, QP(q, id)->tx);
+			wrp(e, id | ((u32)QP(q, id)->len << 16));
+			wrp(e + 4, QP(q, id)->tx);
 			th++;
 			sent++;
 			pacer_sent(&pc, QP(q, id)->len + oh);
@@ -1176,12 +1200,13 @@ static u32 start(void)
 static void tx_pass(void)
 {
 	struct mstate *m = MS;
-	u32 d, got = 0, ret = 0;
+	u32 d, got = 0, ret = 0, info = CFG->info_ports, wm = CFG->w4_copy & ~0x800fff00u, o = 0;
 
 	m->loops++;
 	for (d = 0; d < 2; d++) {
 		u32 h = rd(TXQ_H(d)), t = m->tt[d], n = 0;
 
+		memw();
 		while (t != h && n < 32) {
 			u32 e = TXQ(d) + (t % QN) * 8, w0, tx, id, td;
 
@@ -1189,14 +1214,14 @@ static void tx_pass(void)
 				m->ringfull++;
 				break;
 			}
-			w0 = rd(e);
-			tx = rd(e + 4);
+			w0 = rdp(e);
+			tx = rdp(e + 4);
 			id = w0 & 0xffff;
 			td = TXRING + m->ctx * 32;
-			wr(td, PKT(id));
-			wr(td + 8, 5u << 24);			/* TPORT 5: CDM6 -> QDMA */
-			wr(td + 12, ((tx >> 4) & 0xf) << 8);	/* QID */
-			if (INFO_PORT(tx & 0xf)) {
+			wrp(td, PKT(id));
+			wrp(td + 8, 5u << 24);			/* TPORT 5: CDM6 -> QDMA */
+			wrp(td + 12, ((tx >> 4) & 0xf) << 8);	/* QID */
+			if (info & (1u << (tx & 0xf))) {
 				/*
 				 * Wi-Fi and MTK-tagged ports: the frame's PSE info as it came in. RX words 5-7 go back
 				 * in TX words 5-7 (the Wi-Fi info is in w6: 0x20008 for WDMA0 on an R4 Pro), RX w2 7:0
@@ -1206,21 +1231,19 @@ static void tx_pass(void)
 				 * in a TX descriptor it makes the TDMA take the descriptor for done (coherence error,
 				 * TX hung; measured on an R4), so never.
 				 */
-				u32 wm = CFG->w4_copy & ~0x800fff00u;
-
-				wr(td + 16, ((tx & 0xf) << 16) | ((rd(RXINFO(id)) & 0xff) << 8) |
-					    (rd(RXINFO(id) + 4) & wm));
-				wr(td + 20, rd(RXINFO(id) + 8));
-				wr(td + 24, rd(RXINFO(id) + 12));
-				wr(td + 28, rd(RXINFO(id) + 16) & 0x7fffffffu);
+				wrp(td + 16, ((tx & 0xf) << 16) | ((rdp(RXINFO(id)) & 0xff) << 8) |
+					    (rdp(RXINFO(id) + 4) & wm));
+				wrp(td + 20, rdp(RXINFO(id) + 8));
+				wrp(td + 24, rdp(RXINFO(id) + 12));
+				wrp(td + 28, rdp(RXINFO(id) + 16) & 0x7fffffffu);
 			} else {
-				wr(td + 16, (tx & 0xf) << 16);	/* final PSE port */
-				wr(td + 20, 0);
-				wr(td + 24, 0);
-				wr(td + 28, 0);
+				wrp(td + 16, (tx & 0xf) << 16);	/* final PSE port */
+				wrp(td + 20, 0);
+				wrp(td + 24, 0);
+				wrp(td + 28, 0);
 			}
 			memw();
-			wr(td + 4, D_LEN(w0 >> 16) | D_LS0);
+			wrp(td + 4, D_LEN(w0 >> 16) | D_LS0);
 			m->txid[m->ctx] = id;
 			m->ctx = (m->ctx + 1) % TXN;
 			t++;
@@ -1237,19 +1260,20 @@ static void tx_pass(void)
 		wr(TX_CTX, m->ctx);
 		m->sent += got;
 	}
-	while (m->done != m->ctx && (rd(TXRING + m->done * 32 + 4) & D_DDONE)) {
-		u32 id = m->txid[m->done], o = ret_to();
+	while (m->done != m->ctx && (rdp(TXRING + m->done * 32 + 4) & D_DDONE)) {
+		u32 id = m->txid[m->done];
 
 		if (id == 0xffffffffu) {	/* a test descriptor (0x24): nothing to return */
 			m->done = (m->done + 1) % TXN;
 			continue;
 		}
-		wr(RETE(o, 0, m->rh[o]), id);
+		if (!(ret++ & 7))		/* look again after every 8 buffers */
+			o = ret_to();
+		wrp(RETE(o, 0, m->rh[o]), id);
 		m->rh[o]++;
 		m->txid[m->done] = 0xffffffffu;
 		m->done = (m->done + 1) % TXN;
 		m->reclaimed++;
-		ret = 1;
 	}
 	if (ret) {
 		memw();
