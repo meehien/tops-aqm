@@ -63,6 +63,9 @@ u32 sta_get(struct stas *l, u32 wcid, u32 port)
 	s->sum[0] = s->sum[1] = 0;
 	s->wait = 1;		/* no try while the first frames of a download come back */
 	s->gap = 0;
+	l->full &= ~(1u << k);
+	if (l->ring[port].full && !l->count)
+		l->full |= 1u << k;
 	if (wcid >= l->top)
 		l->top = wcid + 1;
 	return k;
@@ -274,7 +277,7 @@ static u32 sta_starved(const struct stas *l, const struct sta *s, u32 n, u32 bur
 /* t_held is not to be older than it has to be for STA_BLIND to be over */
 static void sta_held(struct stas *l, u32 now)
 {
-	if (l->hold)
+	if (l->hold | l->full)
 		l->t_held = now;
 	else if (now - l->t_held > STA_BLIND * l->mhz)
 		l->t_held = now - STA_BLIND * l->mhz;	/* or it would look recent when the time has wrapped */
@@ -399,4 +402,58 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
 		l->t_window = now;
 		sta_window(l);
 	}
+}
+
+static void ring_set(struct stas *l, u32 port, u32 full)
+{
+	u32 k;
+
+	l->ring[port].full = full;
+	for (k = 1; k < STA_N; k++) {
+		if (l->s[k].port != port)
+			continue;
+		if (full && !l->count)
+			l->full |= 1u << k;
+		else
+			l->full &= ~(1u << k);
+	}
+}
+
+void sta_rings(struct stas *l, u32 on, u32 count)
+{
+	u32 i;
+
+	l->count = count;
+	l->full = 0;
+	l->ring[0].full = l->ring[1].full = 0;
+	if (on)		/* else the counters stay for the host */
+		for (i = 0; i < sizeof(l->ring) / 4; i++)
+			((u32 *)l->ring)[i] = 0;
+}
+
+/*
+ * The frames for a port wait in the ring of its WDMA until WED has a token for them and the chip takes them. When it is
+ * full, the PSE stops who sends to the port. An empty ring has its DMA index one ahead of the CPU index (measured), and
+ * a full one has both the same. Should an empty one have that, too, in some state, e.g. after a reset of the chip, all
+ * that goes there would wait for good. So it only counts as full when it was filling up before.
+ */
+void sta_ring(struct stas *l, u32 port, u32 crx, u32 drx, u32 now)
+{
+	struct ring *r = &l->ring[port];
+	u32 used = (drx - crx - 1) & (RING_N - 1);
+
+	if (used == RING_N - 1 && r->used < RING_N / 2)
+		used = 0;
+	r->used = used;
+	if (used > r->max)
+		r->max = used;
+	if (r->full) {
+		r->time += (now - r->t_look) >> 8;
+		if (used <= RING_FULL / 2)
+			ring_set(l, port, 0);
+	} else if (used >= RING_FULL) {
+		r->times++;
+		ring_set(l, port, 1);
+	}
+	r->t_look = now;
 }

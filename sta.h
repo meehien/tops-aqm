@@ -64,6 +64,10 @@
 #define STA_PROBE	32u
 #define STA_EST_MAX	0x3fffu		/* more than the tokens of a port */
 
+/* sta_ring() */
+#define RING_N		1024u		/* MTK_WED_WDMA_RING_SIZE of the driver */
+#define RING_FULL	64u		/* frames; no more than 3 were seen as long as the chip takes them */
+
 struct sta {
 	u16 wcid;
 	u8 used;
@@ -119,6 +123,15 @@ struct stas {
 		u32 drain;	/* nothing goes to this port yet */
 	} port[2];
 	u32 t_start;
+	struct ring {
+		u32 used, t_look;	/* the last look */
+		u32 full;
+		u32 max;	/* frames */
+		u32 times;	/* it became full */
+		u32 time;	/* that it was full, in cycles >> 8 */
+	} ring[2];
+	u32 full;	/* the stations at a port whose ring is full */
+	u32 count;	/* sta_rings(): leave l->full alone */
 	struct sta_stats st;
 	struct sta s[STA_N];
 };
@@ -134,5 +147,9 @@ void sta_sent(struct stas *l, u32 k, u32 now);
  * a look at the page, from time to time (much more often than STA_WINDOW); page 0: no copy this time. Changes l->hold
  */
 void sta_look(struct stas *l, const u32 *page, u32 now);
+/* from now on, sta_ring() is called (@on) or not; @count: it only counts */
+void sta_rings(struct stas *l, u32 on, u32 count);
+/* a look at the indices of the WDMA ring in front of a port. Changes l->full */
+void sta_ring(struct stas *l, u32 port, u32 crx, u32 drx, u32 now);
 
 #endif

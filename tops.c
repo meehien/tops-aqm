@@ -277,10 +277,12 @@ struct shcfg {
 	u32 shield;		/* command 0x1d: shorter frames get a tx_shield() when they need one; 0: none */
 	u32 done;		/* command 0x27: the host's page (DDONE), 0: none */
 	u32 sta_us;		/* command 0x28: so much may wait in the Wi-Fi chip for a station, in us (sta_target()), 0: only count */
-	u32 direct;		/* test, command 0x1e: 15:0: final ports whose frames do not go through QDMA; 16: DIR_BARE */
+	/* test, command 0x1e: 15:0: final ports whose frames do not go through QDMA; 16: DIR_BARE, 17: DIR_COUNT */
+	u32 direct;
 };
 #define CFG		((volatile struct shcfg *)C_CFG)
 #define DIR_BARE	(1u << 16)	/* test: words 5-7 of a frame without its own are 0, no tx_shield() */
+#define DIR_COUNT	(1u << 17)	/* test: only count when the ring of a Wi-Fi port is full, see ring_look() */
 
 /* DTCM layout: words 0-127 for results/statistics (read by the host with debugfs mem), aqm state from 0x400 */
 #define OUTW		((volatile u32 *)DTCM)
@@ -528,6 +530,12 @@ static u32 rx_words_late(u32 d)
 #define S_SC_STATAG	33
 #define S_SC_STAST	34
 #define S_SC_STAONE	48	/* wcid | port << 16, frames in the chip, the limit, frames in the best window, at once */
+/*
+ * test, the rings in front of the Wi-Fi ports 8 and 9 since they are looked at: "RING", LAN-to-LAN frames dropped for a
+ * full one, looks without a result; then for each of the two the most frames, how many times it was full, for how long
+ * (cycles >> 8), and whether it is
+ */
+#define S_SC_RING	53
 /* management */
 #define S_TX_SENT	0
 #define S_TX_DONE	1
@@ -1060,6 +1068,81 @@ static void sta_stats(u32 st, u32 *last)
 	}
 }
 
+/*
+ * Test: a frame that does not go through QDMA waits in the TX ring of the TDMA for its port. That ring also has the
+ * uploads and the downloads to all other ports, so a Wi-Fi port that takes nothing for a while stops them all (17 ms
+ * measured). Before it does, the ring of its WDMA fills: look at it, and hold the stations at that port back
+ * meanwhile. Then a port has at most RING_FULL frames in its ring, 254 in that of the TDMA, RING_ROOM in the TX queue
+ * and twice that until the next look at it: 894, and the ring takes 1023.
+ */
+#define RING_EVERY	(20u * MHZ)	/* one port at a time, so each every 40 us */
+#define RING_ROOM	192u
+#define WDMA_RX(k)	(NETSYS + 0x4900u + 0x400u * (k))	/* RX ring 0: base, size, CRX, DRX */
+
+struct looks {
+	u32 set;		/* CFG->direct, 0 without a Wi-Fi port */
+	u32 t, port;		/* the last look */
+	u32 room;		/* so many frames may be in the TX queue, and go there from one look to the next */
+	u32 sent;		/* since the last look */
+	u32 skipped, dropped;	/* S_SC_RING */
+};
+
+/* no more frames before the next look */
+static inline u32 ring_wait(const struct looks *r)
+{
+	return r->room == RING_ROOM && r->sent >= RING_ROOM;
+}
+
+static void ring_look(struct looks *r, u32 now)
+{
+	u32 set = CFG->direct, w, crx, drx, i;
+
+	r->t = now;
+	if (!(set & STA_PORTS))
+		set = 0;
+	if (set != r->set) {
+		r->set = set;
+		sta_rings(STAQ, set, set & DIR_COUNT);
+	}
+	r->room = QN - 1;
+	r->sent = 0;
+	if (!set)
+		return;
+	if (!(set & DIR_COUNT))
+		r->room = RING_ROOM;
+	r->port ^= 1;
+	w = WDMA_RX(r->port);
+	if ((rd(w + 4) & 0xfff) != RING_N) {		/* not in use: empty */
+		sta_ring(STAQ, r->port, 0, 1, now);
+	} else {
+		/* both indices of the same moment, or an empty ring could look full */
+		for (i = 0; i < 2; i++) {
+			crx = rd(w + 8);
+			drx = rd(w + 12);
+			if (rd(w + 8) == crx) {
+				sta_ring(STAQ, r->port, crx, drx, now);
+				break;
+			}
+		}
+		r->skipped += i == 2;
+	}
+}
+
+static void ring_stats(u32 st, const struct looks *r)
+{
+	u32 k;
+
+	wr(st + 4 * S_SC_RING, 0x474e4952);
+	wr(st + 4 * (S_SC_RING + 1), r->dropped);
+	wr(st + 4 * (S_SC_RING + 2), r->skipped);
+	for (k = 0; k < 2; k++) {
+		wr(st + 4 * (S_SC_RING + 3 + 4 * k), STAQ->ring[k].max);
+		wr(st + 4 * (S_SC_RING + 4 + 4 * k), STAQ->ring[k].times);
+		wr(st + 4 * (S_SC_RING + 5 + 4 * k), STAQ->ring[k].time);
+		wr(st + 4 * (S_SC_RING + 6 + 4 * k), STAQ->ring[k].full);
+	}
+}
+
 /* scheduler core: d = 0 upload, 1 download */
 static void sched_core(u32 core, u32 d, u32 *wl)
 {
@@ -1070,6 +1153,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	u32 hperr = 0, nxt[2], upto[2], h[2], order, got, waits = 0, t_wait = 0;
 	u32 rate = d ? CFG->rate_down : CFG->rate_up, oh = CFG->overhead, epoch = rd(C_EPOCH);
 	u32 done = d && POOL->dram && page_ok(CFG->done) ? CFG->done : 0, t_sta = 0, last_sta = 0;
+	struct looks look = { .room = QN - 1 };
 	struct pacer pc;
 	u8 qids[16];
 
@@ -1094,7 +1178,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	wr(st + 4 * S_SC_RATE, rate);
 	pacer_init(&pc, rate, ccount());
 	if (done) {
-		for (k = 0; k < S_SC_STAONE + 5 - S_SC_STA; k++)
+		for (k = 0; k < S_SC_RING + 11 - S_SC_STA; k++)
 			wr(st + 4 * (S_SC_STA + k), 0);
 		sta_init(STAQ, MHZ, CFG->sta_us, ccount());
 	}
@@ -1114,8 +1198,15 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			sta_target(l, CFG->sta_us);	/* may change while it runs */
 			sta_look(l, hp_copy(done, DDONE, (4 * (STA_PAGE_CNT + l->top) + 63) & ~63u) ? 0 :
 				 (const u32 *)DDONE, now);
-			if (aqm_hold_due(q, l->hold))
-				aqm_hold(q, l->hold);
+			if (aqm_hold_due(q, l->hold | l->full))
+				aqm_hold(q, l->hold | l->full);
+		}
+		if (done && now - look.t > RING_EVERY) {
+			u32 full = STAQ->full;
+
+			ring_look(&look, now);
+			if (full != STAQ->full)
+				aqm_hold(q, STAQ->hold | STAQ->full);
 		}
 		/* what waits for a station must leave room for the uploads */
 		if (done && now - STAQ->t_held < STA_BLIND * MHZ && ac->cap > CFG->cap / 2)
@@ -1136,7 +1227,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 				nxt[c] = rdp(RXQ(c, d) + (rt[c] % QN) * 16 + 8);
 		}
 		for (got = 0;; got++) {
-			u32 e, w0, w1, w2, id, tx, qid;
+			u32 e, w0, w1, w2, id, tx, qid, room = QN - 1;
 			struct aqm_pkt p;
 
 			c = order ? came_first(nxt[0], nxt[1]) : rt[0] == h[0];
@@ -1161,6 +1252,13 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 				u32 s = frame_sta(id, tx & 0xf);
 
 				if (w2 & E_BYP) {
+					if (STAQ->full >> s & 1 || ring_wait(&look)) {
+						on_drop(&sc, id, DR_OVER);
+						look.dropped++;
+						continue;
+					}
+					room = look.room;
+					look.sent++;
 					if (s)		/* never held, but it is in the chip */
 						sta_sent(STAQ, s, now);
 				} else {
@@ -1171,9 +1269,9 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			}
 			if (w2 & E_BYP) {
 				/* LAN to LAN: straight to TX, no queue management, no pacing */
-				if (th - tt >= QN - 1)
+				if (th - tt >= room)
 					tt = rd(TXQ_T(d));
-				if (th - tt >= QN - 1) {
+				if (th - tt >= room) {
 					on_drop(&sc, id, DR_OVER);
 					txqfull++;
 				} else {
@@ -1203,12 +1301,12 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			wr(C_ORDER, 0);
 		}
 		pacer_tick(&pc, now);
-		while (q->st.backlog && pacer_may_send(&pc)) {
+		while (q->st.backlog && !ring_wait(&look) && pacer_may_send(&pc)) {
 			u32 id, e;
 
-			if (th - tt >= QN - 1) {
+			if (th - tt >= look.room) {
 				tt = rd(TXQ_T(d));
-				if (th - tt >= QN - 1) {
+				if (th - tt >= look.room) {
 					txqfull++;
 					break;
 				}
@@ -1230,11 +1328,12 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 
 				if (s) {
 					sta_sent(STAQ, s, now);
-					q->hold = STAQ->hold;
+					q->hold = STAQ->hold | STAQ->full;
 				}
 			}
 			th++;
 			sent++;
+			look.sent++;
 			pacer_sent(&pc, q->cur.len + oh);
 		}
 		if (q->st.backlog && !pacer_may_send(&pc))
@@ -1261,8 +1360,10 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
 			wr(st + 4 * S_SC_HPERR, hperr);
 			wr(st + 4 * S_SC_LOOPS, loops);
-			if (done)
+			if (done) {
 				sta_stats(st, &last_sta);
+				ring_stats(st, &look);
+			}
 			if (ep != epoch) {
 				epoch = ep;
 				q->st.sojourn_max = 0;
@@ -1278,9 +1379,13 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		u32 id, e;
 
 		wdt_kick(core, wl);
-		if (th - tt >= QN - 1) {
+		if (done && ccount() - look.t > RING_EVERY)
+			ring_look(&look, ccount());
+		if (ring_wait(&look))
+			continue;
+		if (th - tt >= look.room) {
 			tt = rd(TXQ_T(d));
-			if (th - tt >= QN - 1)
+			if (th - tt >= look.room)
 				continue;
 		}
 		id = aqm_flush_one(q);
@@ -1289,7 +1394,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		if (done && STA_PORTS >> (q->cur.tx & 0xf) & 1) {
 			u32 s = frame_sta(id, q->cur.tx & 0xf);
 
-			if (STAQ->hold >> s & 1) {
+			if ((STAQ->hold | STAQ->full) >> s & 1) {
 				on_drop(&sc, id, DR_OVER);
 				continue;
 			}
@@ -1300,6 +1405,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		wr(e, id | ((u32)q->cur.len << 16));
 		wr(e + 4, q->cur.tx);
 		th++;
+		look.sent++;
 		memw();
 		wr(TXQ_H(d), th);
 	}
@@ -1314,8 +1420,10 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		wr(st + 4 * S_SC_RATE, rate);
 		wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
 		wr(st + 4 * S_SC_HPERR, hperr);
-		if (done)
+		if (done) {
 			sta_stats(st, &last_sta);
+			ring_stats(st, &look);
+		}
 	}
 }
 
@@ -2349,7 +2457,7 @@ static u32 command(u32 cmd, u32 arg)
 		CFG->sta_us = arg;
 		return CFG->done ? 0 : 0x13;
 	case 0x1e:
-		CFG->direct = arg & 0x1ffff;
+		CFG->direct = arg & 0x3ffff;
 		MS->dir[0] = MS->dir[1] = MS->still = 0;
 		MS->still_t0 = ccount();
 		return 0;

@@ -154,6 +154,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
 | 0x1d | frames for info ports shorter than this (bytes) get a dropped frame in front when they need one, also while running; 0 = never (default 1024) |
 | 0x27 | page aligned address below 4 GiB of the page with what the Wi-Fi chip is done with, 0 removes it (reply 0x10 while running, 0x11 for a bad address) |
 | 0x28 | us that downloads to one Wi-Fi station may wait in the chip, also while running; 0 = only count (default). Bits 18:16: at least so many A-MPDUs, 0 = 3. Bit 19: the last of them by the station's share of the radio (reply 0x12 above 50000, 0x13 without the page) |
+| 0x1e | test: bits 15:0: final ports whose frames go there without QDMA, also while running; 0 = none (default). For the Wi-Fi ports 8 and 9 with the page: when the WDMA ring of one is full, downloads to its stations wait, and frames from the LAN to them are dropped. Bit 17: only count that. Counters: S_SC_RING in tops.c |
 | 0x20 | start: TDMA set-up, a few frames of its own to find the ring that is next (reply 0x400 if one is lost), cores run, then TOPS LIVE to the host |
 | 0x21 | stop: drain port 10, send what is queued, TDMA off (reply 0x4000: a core was not done in time, frames were dropped) |
 | 0x22 | statistics into the management core's DTCM (words 0-127, listed in tops.c) |

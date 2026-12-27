@@ -1893,6 +1893,81 @@ static void t_sta_moves(void)
 	CHECK(i == 5, "%u of 5 frames", i);
 }
 
+/* a look at port @p, whose ring has @used frames: the stations that are held then */
+static u32 ring_at(u32 p, u32 crx, u32 used)
+{
+	sta_ring(&SL, p, crx & (RING_N - 1), (crx + 1 + used) & (RING_N - 1), sim_now += 20 * MHZ);
+	return SL.full;
+}
+
+/* sta_ring(): a full ring holds the stations at its port, and only these */
+static void t_ring(void)
+{
+	u32 a, b, c, i, bad = 0, full = 0, used = 0;
+
+	sim_init(0, 0);
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	a = 1u << sta_get(&SL, 1, 0);
+	b = 1u << sta_get(&SL, 2, 1);
+	sta_rings(&SL, 1, 0);
+	CHECK(!ring_at(0, 0, 0) && !ring_at(1, 7, 0), "empty rings hold %x", SL.full);
+	CHECK(!ring_at(0, 1000, RING_FULL - 1), "%u frames hold", RING_FULL - 1);
+	CHECK(ring_at(0, 1000, RING_FULL) & a && !(SL.full & b), "%u frames: held %x", RING_FULL, SL.full);
+	c = 1u << sta_get(&SL, 3, 0);
+	CHECK(SL.full & c, "a new station at a full port goes on");
+	sta_get(&SL, 1, 1);
+	CHECK(!(SL.full & a), "held for the port it left");
+	sta_get(&SL, 2, 0);
+	CHECK(SL.full & b, "it came to a full port and goes on");
+	SL.t_held = sim_now - STA_BLIND * MHZ;
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	CHECK(SL.full & b && !SL.hold && SL.t_held == sim_now, "a look at the page: %x %x", SL.full, SL.hold);
+	CHECK(ring_at(1, 5, 0) & b, "the empty ring of the other port lets go");
+	CHECK(ring_at(0, 1020, RING_FULL / 2 + 1) & b, "%u frames let go", RING_FULL / 2 + 1);
+	CHECK(!ring_at(0, 1020, RING_FULL / 2), "%u frames hold %x", RING_FULL / 2, SL.full);
+	CHECK(SL.ring[0].times == 1 && SL.ring[0].max == RING_FULL && !SL.ring[1].times, "counted %u, %u, %u",
+	      SL.ring[0].times, SL.ring[0].max, SL.ring[1].times);
+
+	/* equal indices: an empty ring, unless it was filling up */
+	CHECK(!ring_at(0, 3, RING_N - 1) && SL.ring[0].max == RING_FULL, "equal indices after %u frames hold", RING_FULL / 2);
+	ring_at(0, 3, RING_N / 2);
+	CHECK(ring_at(0, 3, RING_N - 1) && ring_at(0, 3, RING_N - 1), "a full ring lets go");
+	CHECK(ring_at(0, 4, RING_N - 2) && SL.ring[0].max == RING_N - 1, "a nearly full ring lets go");
+	ring_at(0, 900, 300);
+	CHECK(!ring_at(0, 0, RING_N - 1), "indices set back: held for good");
+
+	/* the time that it was full, with the look that finds it free */
+	sta_rings(&SL, 1, 0);
+	CHECK(!SL.full && !SL.ring[0].max && !SL.ring[0].times, "not from the start");
+	for (i = 0; i < 1000; i++)
+		ring_at(0, i, i < 100 || i >= 600 ? 0 : 100);
+	CHECK(SL.ring[0].times == 1 && SL.ring[0].time == 500 * (20 * MHZ >> 8), "full %u times, %u", SL.ring[0].times,
+	      SL.ring[0].time);
+	/* only count */
+	sta_rings(&SL, 1, 1);
+	CHECK(!ring_at(0, 0, 500) && SL.ring[0].times == 1, "held while it only counts");
+	sta_get(&SL, 9, 0);
+	CHECK(!SL.full, "a new station is held while it only counts");
+	ring_at(0, 0, 0);
+	/* off: nothing is held, and the counters stay */
+	sta_rings(&SL, 1, 0);
+	ring_at(0, 0, 500);
+	sta_rings(&SL, 0, 0);
+	CHECK(!SL.full && !SL.ring[0].full && SL.ring[0].max == 500, "off: %x, %u", SL.full, SL.ring[0].max);
+
+	sta_rings(&SL, 1, 0);
+	srand(1);
+	for (i = 0; i < 100000; i++) {
+		used += rand() % 80;
+		used = used > 60 ? used - 60 + rand() % 40 : 0;
+		if (used > RING_N - 1)
+			used = RING_N - 1;
+		full = full ? used > RING_FULL / 2 : used >= RING_FULL;
+		bad += !!(ring_at(0, rand(), used) & b) != full;
+	}
+	CHECK(!bad, "%u of 100000 looks", bad);
+}
+
 int main(void)
 {
 	u32 i;
@@ -1953,6 +2028,7 @@ int main(void)
 	t_sta_target();
 	t_sta_share();
 	t_sta_starved();
+	t_ring();
 	t_sta_share_much();
 	t_sta_turns();
 	t_sta_grows();
