@@ -506,6 +506,25 @@ static void parse_one(u32 base, u32 len, u32 up, u32 te, struct meta *m)
 	classify(&f, up, te, 0x1abc, m);
 }
 
+/* fields read by words give the same as by bytes, at every offset */
+static void t_fields(void)
+{
+	struct frame f = { 1024, 96, 0, { 0 } };
+	u32 i, bad = 0;
+
+	for (i = 0; i < 100; i++)
+		mem[1024 + i] = i * 167 + 13;
+	for (i = 0; i + 4 <= 96; i++) {
+		const unsigned char *b = mem + 1024 + i;
+
+		f.have = 0;
+		bad += fbe16(&f, i) != ((u32)b[0] << 8 | b[1]);
+		f.have = 0;
+		bad += fbe32(&f, i) != ((u32)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
+	}
+	CHECK(!bad, "%u fields wrong", bad);
+}
+
 static void t_parse(void)
 {
 	static const unsigned char ts[12] = { 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2 };
@@ -661,6 +680,7 @@ int main(void)
 		t_overack();
 		t_overmark();
 		t_overdrop();
+		t_fields();
 		t_parse();
 		t_ce();
 		t_short();

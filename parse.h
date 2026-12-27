@@ -51,12 +51,21 @@ static inline u32 fb(struct frame *f, u32 off)
 
 static inline u32 fbe16(struct frame *f, u32 off)
 {
-	return (fb(f, off) << 8) | fb(f, off + 1);
+	u32 sh = (off & 3) * 8, v;
+
+	if (sh == 24)
+		return (fb(f, off) << 8) | fb(f, off + 1);
+	v = (fw(f, off >> 2) >> sh) & 0xffff;
+	return ((v & 0xff) << 8) | (v >> 8);
 }
 
 static inline u32 fbe32(struct frame *f, u32 off)
 {
-	return (fbe16(f, off) << 16) | fbe16(f, off + 2);
+	u32 sh = (off & 3) * 8, v = fw(f, off >> 2);
+
+	if (sh)
+		v = (v >> sh) | (fw(f, (off >> 2) + 1) << (32 - sh));
+	return __builtin_bswap32(v);
 }
 
 static inline u32 mix(u32 x)
