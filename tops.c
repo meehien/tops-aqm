@@ -104,6 +104,7 @@ struct pool {
 	u32 dram;	/* 1: frames in DRAM (D3); 0: frames in the packet SRAM */
 	u32 ch[2];	/* the DRAM chunks */
 	u32 nbuf;	/* buffers for traffic: ids 0..nbuf-1; test frames: nbuf..nbuf+NINJ-1 */
+	u32 rxn;	/* slots of each RX ring, a power of 2 */
 	u32 own0;	/* RX core 1 owns ids own0..nbuf-1 at start, core 0 the ids below own0 */
 	u32 hp;		/* this core's HPDMA channel (cluster instance, channel = core) */
 	u32 hp_err;	/* HPDMA jobs that did not finish in time */
@@ -166,9 +167,10 @@ static inline u32 ret_to(void)
 
 /* rings in cluster L2 */
 #define NRX		4
-#define RXN		32
+#define RXN		128		/* slots of an RX ring with DRAM buffers */
+#define RXN_SRAM	32		/* with SRAM buffers: 682 of them have to fill the rings and hold the queues */
 #define TXN		256
-#define RXRING(n)	(0x09810000u + (n) * 0x400u)
+#define RXRING(n)	(0x09810000u + (n) * 0x1000u)
 #define TXRING		0x09814000u
 
 /* control block */
@@ -404,6 +406,7 @@ static void pool_load(u32 core)
 	p->ch[0] = p->dram ? a : 0;
 	p->ch[1] = p->dram ? b : 0;
 	p->nbuf = p->dram ? DNBUF : NBUF;
+	p->rxn = p->dram ? RXN : RXN_SRAM;
 	p->own0 = p->nbuf / 2;
 	p->hp = HP_CLUST + 0x100u * (core & 3);
 	p->hp_err = 0;
@@ -533,17 +536,18 @@ static void rx_core(u32 c, u32 *wl)
 	u32 w4s[2] = { 0, 0 }, w7s[2] = { 0, 0 }, w5u = 0, w6u = 0, w2u = 0, w3u = 0, hperr = 0, stale = 0, stalefix = 0;
 	u32 padded = 0;
 	u32 seq[2], turn, late = 0, t_late = 0;		/* number of the next frame in each ring, and whose turn it is */
+	u32 rxn = pl->rxn;
 
-	/* the management core posted ids base + k * RXN + i in ring 2c + k (start()) */
+	/* the management core posted ids base + k * rxn + i in ring 2c + k (start()) */
 	for (k = 0; k < 2; k++)
-		for (id = 0; id < RXN; id++)
-			rxid[k][id] = base + k * RXN + id;
+		for (id = 0; id < rxn; id++)
+			rxid[k][id] = base + k * rxn + id;
 	for (k = 0; k < 2; k++) {
 		next[k] = rd(C_RXSLOT(2 * c + k));
 		seq[k] = (2 * c + k - rd(C_RXFIRST)) % NRX;
 	}
 	turn = seq[1] < seq[0];
-	for (id = base + 2 * RXN; id < end; id++)
+	for (id = base + 2 * rxn; id < end; id++)
 		freel[nf++] = id;
 	wr(C_FREE(c), nf);
 	for (k = 0; k <= S_RX_PADDED; k++)
@@ -694,7 +698,7 @@ static void rx_core(u32 c, u32 *wl)
 					rxid[k][next[k]] = id;
 					post_rx(d, PKT(id));
 				}
-				next[k] = (next[k] + 1) % RXN;
+				next[k] = (next[k] + 1) & (rxn - 1);
 				seq[k] += NRX;
 				took[k] = 1;
 				turn = k ^ 1;
@@ -708,7 +712,7 @@ static void rx_core(u32 c, u32 *wl)
 			for (k = 0; k < 2; k++)
 				if (took[k]) {
 					memw();
-					wr(RX_CRX(2 * c + k), (next[k] - 1) % RXN);
+					wr(RX_CRX(2 * c + k), (next[k] - 1) & (rxn - 1));
 				}
 		}
 		/*
@@ -803,7 +807,7 @@ static void rx_core(u32 c, u32 *wl)
 					break;
 				post_rx(d, rd(d));
 				last = next[k];
-				next[k] = (next[k] + 1) % RXN;
+				next[k] = (next[k] + 1) & (rxn - 1);
 				n++;
 			}
 			if (n) {
@@ -1220,7 +1224,7 @@ static u32 ring_drop(u32 *slot, u32 *ring)
 		post_rx(d, rd(d));
 		memw();
 		wr(RX_CRX(r), slot[r]);
-		slot[r] = (slot[r] + 1) % RXN;
+		slot[r] = (slot[r] + 1) & (POOL->rxn - 1);
 		*ring = r;
 		return D_GETLEN(w1);
 	}
@@ -1305,18 +1309,18 @@ static u32 ring_turn(void)
 static void turn_check(void)
 {
 	struct mstate *m = MS;
-	u32 k, r, was, has, bad = 0;
+	u32 k, r, was, has, bad = 0, rxn = POOL->rxn;
 
 	if (!rd(C_ORDER))
 		return;
 	r = m->turn_first;
-	has = (rd(RX_DRX(r)) - m->turn_slot[r]) % RXN;
+	has = (rd(RX_DRX(r)) - m->turn_slot[r]) & (rxn - 1);
 	for (k = NRX; k-- > 0;) {
 		was = has;
 		r = (m->turn_first + k) % NRX;
-		has = (rd(RX_DRX(r)) - m->turn_slot[r]) % RXN;
+		has = (rd(RX_DRX(r)) - m->turn_slot[r]) & (rxn - 1);
 		/* the first ring, read first, against the last: 0 or 1 ahead, or behind if frames came; else see above */
-		if (k == NRX - 1 ? (was - has) % RXN - 2 < RXN / 2 - 2 : (has - was) % RXN >= RXN / 2)
+		if (k == NRX - 1 ? ((was - has) & (rxn - 1)) - 2 < rxn / 2 - 2 : ((has - was) & (rxn - 1)) >= rxn / 2)
 			bad = 1;
 	}
 	m->turn_bad = bad ? m->turn_bad + 4 : m->turn_bad - !!m->turn_bad;
@@ -1335,10 +1339,11 @@ static u32 start(void)
 	/*
 	 * frames both directions may queue. The cap has to leave room for the buffers held in the RX rings, in the TX
 	 * ring and as spares of the idle RX core. The SRAM pool (682 buffers) has a default of 400 and a maximum of 460,
-	 * because with 480 the busy RX core ran out first. The DRAM pool (4064 buffers) has 3072 and 3600.
+	 * because with 480 the busy RX core ran out first. The DRAM pool (4064 buffers, 512 of them in the RX rings) has
+	 * 3072 and 3200.
 	 */
 	{
-		u32 dflt = POOL->dram ? 3072 : 400, max = POOL->dram ? 3600 : 460;
+		u32 dflt = POOL->dram ? 3072 : 400, max = POOL->dram ? 3200 : 460;
 
 		CFG->cap = CFG->cap_req ? (CFG->cap_req > max ? max : CFG->cap_req) : dflt;
 	}
@@ -1372,9 +1377,9 @@ static u32 start(void)
 		return 0x100 | err;	/* the TDMA did not get idle: do not touch it */
 	/* RX rings: ring 0/1 with buffers 0-63 (core 0), ring 2/3 with 341-404 (core 1) */
 	for (n = 0; n < NRX; n++) {
-		u32 base = (n < 2 ? 0 : POOL->own0) + (n & 1) * RXN;
+		u32 base = (n < 2 ? 0 : POOL->own0) + (n & 1) * POOL->rxn;
 
-		for (i = 0; i < RXN; i++)
+		for (i = 0; i < POOL->rxn; i++)
 			post_rx(RXRING(n) + i * 32, PKT(base + i));
 	}
 	for (i = 0; i < TXN; i++) {
@@ -1390,8 +1395,8 @@ static u32 start(void)
 	wr(TX_CTX, 0);
 	for (n = 0; n < NRX; n++) {
 		wr(RX_BASE(n), RXRING(n));
-		wr(RX_CNT(n), RXN);
-		wr(RX_CRX(n), RXN - 1);
+		wr(RX_CNT(n), POOL->rxn);
+		wr(RX_CRX(n), POOL->rxn - 1);
 	}
 	memw();
 	tdma_reset();
@@ -1853,7 +1858,7 @@ static u32 command(u32 cmd, u32 arg)
 	case 0x15: CFG->l4s_us = arg; return 0;
 	case 0x16: CFG->feat = arg; return 0;
 	case 0x17: CFG->qid[(arg >> 8) & 0xf] = arg & 0xff; return 0;
-	case 0x18: CFG->cap_req = arg > 3600 ? 3600 : (arg < 64 ? 64 : arg); return 0;
+	case 0x18: CFG->cap_req = arg > 3200 ? 3200 : (arg < 64 ? 64 : arg); return 0;
 	case 0x19: CFG->overhead = arg; return 0;
 	case 0x1a: CFG->info_ports = arg & 0xffff; return 0;
 	case 0x1b: CFG->w4_copy = arg; return 0;

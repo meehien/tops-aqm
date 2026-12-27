@@ -77,7 +77,7 @@ buffer time at the configured rate. With the 5 ms default the buffer limit dropp
 measured 6.7 % overflow drops and no CoDel drops at 1.5 Gbps.
 
 If mtk-npu hands over two DRAM chunks (command 0x1c, `aqm_dram=1`), the pool grows to 4064 buffers of 2 KiB. The
-cap then defaults to 3072 frames, which is 23 ms at 2.1 Gbps, and can go up to 3600. The cores cannot load from
+cap then defaults to 3072 frames, which is 23 ms at 2.1 Gbps, and can go up to 3200. The cores cannot load from
 DRAM, which is why the RX core copies the first 96 bytes of each frame into the packet SRAM with one HPDMA job for the
 parser to read. When a scheduler marks a frame it rewrites the copy, so a 64 byte HPDMA job has to write it
 back over the frame before TX. The per-frame records of the schedulers stay in the packet SRAM. Chunk addresses are
