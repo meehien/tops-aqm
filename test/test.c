@@ -1404,15 +1404,15 @@ static void t_sta_share(void)
 }
 
 /*
- * STA_SHARE, one of five, one and a half A-MPDUs. A try has just doubled the limit, and an A-MPDU that is a little
- * larger than the ones before comes back: what is left is little for the new limit, but that was not what held the
- * station. Later all that the chip has comes back at once: then the limit was too low.
+ * One of five. A try has just doubled the limit to @twice, and an A-MPDU of @more frames comes back, more than before:
+ * what is left is little for the new limit, but that was not what held the station. Later all that the chip has comes
+ * back at once: then the limit was too low.
  */
-static void t_sta_share_starved(void)
+static void t_sta_starved_one(u32 target, u32 twice, u32 more, u32 limit)
 {
 	u32 i, k = 0, n, chip = 0, w = 0, tries = 0, most = 0, all = 0;
 
-	sim_init(16000 | 2 << 16 | STA_SHARE, 0);
+	sim_init(target, 0);
 	for (i = 0; i < 20 * 1000; i++) {	/* 10 s */
 		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
 		k = sta_get(&SL, 1, 0);
@@ -1423,8 +1423,8 @@ static void t_sta_share_starved(void)
 		n = 0;
 		if (i % 60 == 59)
 			n = 87;
-		if (i >= 10 * 1000 && SL.windows != w && SL.s[k].lim >= 3 * 87 && chip >= 88) {
-			n = 88;		/* the first look after the limit went up */
+		if (i >= 10 * 1000 && SL.windows != w && SL.s[k].lim >= twice && chip >= more) {
+			n = more;		/* the first look after the limit went up */
 			tries++;
 		}
 		if (i == 19 * 1000) {
@@ -1439,11 +1439,20 @@ static void t_sta_share_starved(void)
 		if (i >= 10 * 1000 && i < 19 * 1000 && SL.s[k].lim > most)
 			most = SL.s[k].lim;
 	}
-	printf("  %u tries with a larger A-MPDU: limit up to %u, starved %u; then all at once: starved %u\n", tries, most,
-	       all, SL.st.starved);
+	printf("  target 0x%x, %u tries with %u frames at once: limit up to %u, starved %u; then all at once: starved %u\n",
+	       target, tries, more, most, all, SL.st.starved);
 	CHECK(tries, "no try");
-	CHECK(!all && most <= 3 * 88 + 2, "after a try: starved %u, limit %u", all, most);
+	CHECK(!all && most <= limit, "after a try: starved %u, limit %u", all, most);
 	CHECK(SL.st.starved == all + 1, "all came back: starved %u", SL.st.starved - all);
+}
+
+static void t_sta_starved(void)
+{
+	/* one and a half A-MPDUs, twice that during a try */
+	t_sta_starved_one(16000 | 2 << 16 | STA_SHARE, 3 * 87, 88, 3 * 88 + 2);
+	/* two and three of them, without STA_SHARE */
+	t_sta_starved_one(16000 | 2 << 16, 4 * 87, 88, 4 * 88);
+	t_sta_starved_one(16000, 6 * 87, 132, 6 * 132);
 }
 
 /*
@@ -1902,7 +1911,7 @@ int main(void)
 	}
 	t_sta_target();
 	t_sta_share();
-	t_sta_share_starved();
+	t_sta_starved();
 	t_sta_share_much();
 	t_sta_turns();
 	t_sta_grows();

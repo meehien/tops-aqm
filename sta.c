@@ -257,17 +257,17 @@ static void sta_window(struct stas *l)
 
 /*
  * @n frames came back to a station that is held, and less than a quarter of the limit is left: the chip may have had
- * none before we heard of it. With l->share the limit may be little more than one A-MPDU, and one that comes back
- * leaves less than that every time. So there it is a quarter of what the limit has beyond one A-MPDU, @burst, as it
- * was before these frames. And it is this limit that must have held the station: after a higher one for a try, or for a
+ * none before we heard of it. But it must be this limit that held the station: after a higher one for a try, or for a
  * larger A-MPDU, there is little left in any case.
+ * With l->share the limit may be little more than one A-MPDU, and one that comes back leaves less than a quarter every
+ * time. So there it is a quarter of what the limit has beyond one A-MPDU, @burst, as it was before these frames.
  */
 static u32 sta_starved(const struct stas *l, const struct sta *s, u32 n, u32 burst)
 {
-	if (!l->share)
-		return s->est < s->lim / 4;
 	if (s->est + n <= s->lim - s->lim / 8)
 		return 0;
+	if (!l->share)
+		return s->est < s->lim / 4;
 	return s->lim > burst && s->est < (s->lim - burst) / 4;
 }
 
