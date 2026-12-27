@@ -1446,8 +1446,49 @@ static void t_sta_starved_one(u32 target, u32 twice, u32 more, u32 limit)
 	CHECK(SL.st.starved == all + 1, "all came back: starved %u", SL.st.starved - all);
 }
 
+/* @n frames come back to a station that is held with @est in the chip and the limit @lim: is it too low? */
+static void t_sta_starved_at(u32 share, u32 lim, u32 est, u32 n, u32 starved)
+{
+	struct sta *s;
+	u32 i, k;
+
+	sim_init(16000 | share, 0);
+	for (i = 0; i < 10; i++) {
+		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+		k = sta_get(&SL, 1, 0);
+	}
+	s = &SL.s[k];
+	s->lim = lim;
+	s->est = est;
+	s->burst[0] = s->burst[1] = 100;
+	SL.hold |= 1u << k;
+	SL.t_window = sim_now;
+	page[STA_PAGE_CNT + 1] += n;
+	page[STA_EVENTS]++;
+	page[STA_USED] = est > n ? est - n : 0;
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	CHECK(SL.st.starved == starved, "limit %u, %u of %u came back, share %u: starved %u", lim, n, est, !!share,
+	      SL.st.starved);
+	CHECK(!(SL.hold >> k & 1), "limit %u, %u of %u came back: still held", lim, n, est);
+}
+
 static void t_sta_starved(void)
 {
+	/* less than a quarter is left, of a limit that held the station */
+	t_sta_starved_at(0, 400, 400, 300, 0);
+	t_sta_starved_at(0, 400, 400, 301, 1);
+	t_sta_starved_at(0, 400, 351, 300, 1);
+	t_sta_starved_at(0, 400, 350, 300, 0);
+	t_sta_starved_at(0, 64, 64, 49, 1);
+	t_sta_starved_at(0, 64, 56, 56, 0);
+	/* more than we knew of */
+	t_sta_starved_at(0, 400, 10, 380, 1);
+	t_sta_starved_at(0, 400, 10, 350, 0);
+	/* a quarter of what the limit has beyond one A-MPDU */
+	t_sta_starved_at(STA_SHARE, 400, 400, 325, 0);
+	t_sta_starved_at(STA_SHARE, 400, 400, 326, 1);
+	t_sta_starved_at(STA_SHARE, 400, 351, 300, 1);
+	t_sta_starved_at(STA_SHARE, 400, 350, 300, 0);
 	/* one and a half A-MPDUs, twice that during a try */
 	t_sta_starved_one(16000 | 2 << 16 | STA_SHARE, 3 * 87, 88, 3 * 88 + 2);
 	/* two and three of them, without STA_SHARE */
