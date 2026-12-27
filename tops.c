@@ -38,6 +38,7 @@
 #define WRBK_RX_FIFO(x)	TDMA(0x348 + 4 * (x))
 #define WRBK_SIDX	TDMA(0x388)
 #define PREF_RX_FIFO1	TDMA(0x3ec)
+#define TDMA_RX_CFG	(NETSYS + 0x162cu)	/* bits 8:6 as MediaTek's firmware sets them */
 #define PSE_OQ_TDMA	(NETSYS + 0x01b4u)	/* PSE OQ status 5: port 10 in bits 11:0 (pages) */
 
 #define PREF_EN		(1u << 0)
@@ -1387,6 +1388,8 @@ static u32 start(void)
 	tdma_reset();
 	wr(WRBK_TX, (rd(WRBK_TX) & 0xfff03fffu) | (1u << 14));	/* write-back threshold 1 */
 	wr(WRBK_RX, (rd(WRBK_RX) & 0xfff03fffu) | (1u << 14));
+	/* MediaTek's management image sets these bits before it turns the TDMA on, its driver expects all 4 rings in use */
+	setb(TDMA_RX_CFG, 7u << 6);
 	wr(INT_STA, 0xffffffffu);
 	setb(PREF_TX, PREF_EN);
 	setb(PREF_RX, PREF_EN);
