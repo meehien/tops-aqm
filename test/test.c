@@ -13,6 +13,8 @@ static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
 	printf(__VA_ARGS__); printf("\n"); } } while (0)
 
+#define CHECK_QUIET(c, ...) do { if (!(c)) CHECK(0, __VA_ARGS__); } while (0)	/* in long loops: count failures only */
+
 /* --- memory for parse.h ---------------------------------------------------------------------------------------- */
 static unsigned char mem[1 << 16];
 u32 rdw(u32 a) { u32 v; memcpy(&v, mem + a, 4); return v; }
@@ -178,6 +180,147 @@ static void t_codel(int ecn)
 		CHECK(nmark == 3 && dropreason[0] == 0 && ndrop == 0, "ecn: marks %u, drops %u", nmark, dropreason[0]);
 	else
 		CHECK(dropreason[0] == 3 && nmark == 0, "drop (%d): codel drops %u marks %u", ecn, dropreason[0], nmark);
+}
+
+/*
+ * a queue that never drains for 16 s (three wraps of the cycle counter): 200 frames of one flow stand, one leaves
+ * every 100 us, so every frame waits 20 ms. After the first second CoDel must act in every half second.
+ */
+static void t_codel_wrap(u32 start)
+{
+	u32 id, i, us, last = 0, quiet = 0;
+
+	setup(F_HOSTS, 240, 0);
+	for (i = 0; i < 200; i++)
+		put(i, 5, 1, 1514, 0, start);
+	for (us = 100; us <= 16000000; us += 100) {
+		u32 now = start + us * MHZ;
+
+		ndropped = 0;
+		id = aqm_dequeue(&Q, now);
+		CHECK_QUIET(id != AQM_NONE, "empty at %u us", us);
+		put(id, 5, 1, 1514, 0, now);
+		for (i = 0; i < ndropped; i++)
+			put(dropped[i], 5, 1, 1514, 0, now);
+		if (!(us % 500000)) {
+			if (us > 1000000 && Q.st.drop_codel == last)
+				quiet++;
+			last = Q.st.drop_codel;
+		}
+	}
+	CHECK(!quiet, "CoDel idle in %u of 30 half seconds of standing queue (start %u)", quiet, start);
+}
+
+/* one ECN flow that leaves slower than CoDel wants to mark (a frame every 25 ms): marks go on for 16 s all the same */
+static void t_codel_ecn_slow(void)
+{
+	u32 id, i, ms, last = 0, quiet = 0;
+
+	setup(F_ECN | F_HOSTS, 240, 0);
+	for (i = 0; i < 100; i++)
+		put(i, 5, 1, 1514, 2, 0);
+	for (ms = 25; ms <= 16000; ms += 25) {
+		u32 now = ms * 1000 * MHZ;
+
+		id = aqm_dequeue(&Q, now);
+		CHECK_QUIET(id != AQM_NONE, "empty at %u ms", ms);
+		put(id, 5, 1, 1514, 2, now);
+		if (!(ms % 500)) {
+			if (ms > 1000 && Q.st.mark_codel == last)
+				quiet++;
+			last = Q.st.mark_codel;
+		}
+	}
+	CHECK(!quiet, "no marks in %u of 30 half seconds", quiet);
+}
+
+/* keeps 200 frames of flow 5 standing from *us on, for ms milliseconds, one leaving every 100 us */
+static void stand(u32 *us, u32 ms)
+{
+	u32 id, i, end = *us + ms * 1000;
+
+	for (; *us != end; *us += 100) {
+		ndropped = 0;
+		id = aqm_dequeue(&Q, *us * MHZ);
+		if (id != AQM_NONE)
+			put(id, 5, 1, 1514, 0, *us * MHZ);
+		for (i = 0; i < ndropped; i++)
+			put(dropped[i], 5, 1, 1514, 0, *us * MHZ);
+	}
+}
+
+/*
+ * a flow that comes back after a pause of ms: a full interval without drops, then one drop first (count 1) if the pause
+ * was longer than 16 intervals. The pause itself is only seen through aqm_tick(), as in sched_core().
+ */
+static void t_codel_pause(u32 ms)
+{
+	u32 us = 100, i, before;
+
+	setup(F_HOSTS, 240, 0);
+	for (i = 0; i < 200; i++)
+		put(i, 5, 1, 1514, 0, 0);
+	stand(&us, 2000);
+	CHECK(Q.flow[5].dropping && Q.flow[5].count > 4, "not dropping before the pause (count %u)", Q.flow[5].count);
+	while (aqm_dequeue(&Q, us * MHZ) != AQM_NONE)
+		;
+	CHECK(!Q.flow[5].first_above, "first_above left in an empty flow");
+	for (i = 0; i < ms; i++, us += 1000)
+		aqm_tick(&Q, us * MHZ);
+	before = Q.st.drop_codel;
+	for (i = 0; i < 200; i++)
+		put(i, 5, 1, 1514, 0, us * MHZ);
+	stand(&us, 95);
+	CHECK(Q.st.drop_codel == before, "%u drops in the first interval after %u ms", Q.st.drop_codel - before, ms);
+	stand(&us, 20);
+	CHECK(Q.flow[5].dropping && Q.flow[5].count == 1, "count %u after a pause of %u ms", Q.flow[5].count, ms);
+}
+
+/* the overflow drop empties a flow too: nothing of the old interval may be left */
+static void t_codel_overflow_empty(void)
+{
+	setup(F_HOSTS, 240, 0);
+	C.cap = 2;
+	put(0, 5, 1, 1514, 0, 0);
+	Q.flow[5].first_above = 1234;
+	put(1, 6, 1, 100, 0, 0);
+	put(2, 7, 1, 100, 0, 0);		/* over the cap: the longest flow, 5, loses its only frame */
+	CHECK(Q.flow[5].qlen == 0 && !Q.flow[5].first_above, "first_above %u with %u frames", Q.flow[5].first_above,
+	      Q.flow[5].qlen);
+}
+
+/* the clock at 0 while dropping: the time kept is behind it, not ahead */
+static void t_codel_clock_zero(void)
+{
+	u32 i;
+
+	setup(F_HOSTS, 240, 0);
+	for (i = 0; i < 20; i++)
+		put(i, 5, 1, 1514, 0, 0u - 50000 * MHZ);
+	aqm_tick(&Q, 0);
+	Q.clk = 0;
+	Q.flow[5].first_above = ~0u - 5;
+	Q.flow[5].dropping = 1;
+	Q.flow[5].count = 1;
+	Q.flow[5].drop_next = ~0u - 5;
+	aqm_dequeue(&Q, 0);
+	CHECK(Q.flow[5].dropping, "left the drop phase at clock 0");
+	aqm_dequeue(&Q, 0);
+	CHECK(Q.flow[5].dropping, "left the drop phase at clock 0, second call");
+}
+
+/* the clock over 60 s in uneven steps, against 64-bit arithmetic */
+static void t_clock(void)
+{
+	unsigned long long t = 0;
+	u32 k;
+
+	setup(F_HOSTS, 240, 0);
+	for (k = 0; t < 60ull * 1000000 * MHZ; k++) {
+		t += 1 + (k * 7919ull) % 3000017;
+		aqm_tick(&Q, (u32)t);
+	}
+	CHECK(Q.clk == (u32)(t >> 10), "clock %u, want %u", Q.clk, (u32)(t >> 10));
 }
 
 /* L4S: ECT(1) frames are marked when their sojourn is above 1 ms, never dropped by CoDel */
@@ -586,6 +729,16 @@ int main(void)
 		t_codel(0);
 		t_codel(1);
 		t_codel(2);
+		t_codel_wrap(0);
+		t_codel_wrap(0xfffffff0u);
+		t_codel_ecn_slow();
+		t_codel_pause(1700);
+		t_codel_pause(3000);
+		t_codel_pause(4300);
+		t_codel_pause(12000);
+		t_codel_overflow_empty();
+		t_codel_clock_zero();
+		t_clock();
 		t_l4s();
 		t_ackf();
 		t_overflow();
