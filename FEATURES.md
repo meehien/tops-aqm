@@ -14,3 +14,4 @@
 | host unit tests of aqm.c and parse.h over both buffer layouts | done | #1 |
 | reproducible images (SOURCE_DATE_EPOCH in the image header) | done | #1 |
 | upload drops instead of marking (feature bit 32), for ISPs that clear ECN on outgoing packets | done | #2 |
+| frames below 60 bytes (a short frame whose VLAN tag the PPE took off) are padded, not dropped | done | #3 |

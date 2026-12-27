@@ -31,13 +31,13 @@ runtime under it.
 
 ## Build
 
-    make CROSS=/path/to/xtensa-dc233c_zephyr-elf/bin/xtensa-dc233c_zephyr-elf- VER=aqm-5
+    make CROSS=/path/to/xtensa-dc233c_zephyr-elf/bin/xtensa-dc233c_zephyr-elf- VER=aqm-7
     make -C test
 
 The first command gives `tops-aqm-offload.img` for cores 0-3 and `tops-aqm-mgmt.img` for the management core, in
 MediaTek's NPU image format as `scripts/npu-fw-pack.py` writes it. The header time comes from SOURCE_DATE_EPOCH when
 it is set, which makes two builds of the same tree give the same images. The second command builds `aqm.c` and
-`parse.h` for the host. It then runs 1732 checks over both buffer layouts, one in the packet SRAM and one in DRAM.
+`parse.h` for the host. It then runs 2358 checks over both buffer layouts, one in the packet SRAM and one in DRAM.
 
 ## Install
 
