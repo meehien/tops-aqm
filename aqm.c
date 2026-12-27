@@ -87,6 +87,8 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 	q->st.sojourn_max = q->st.sojourn_sum = 0;
 	q->st.mark_over = 0;
 	q->nflows = 0;
+	q->fat = NONE;
+	q->fat_max = 0;
 }
 
 /*
@@ -188,19 +190,39 @@ static void host_pop_head(struct aqm *q)
 
 /* --- enqueue ---------------------------------------------------------------------------------------------------- */
 
-/* the longest flow by bytes loses its head frame (fq_codel's overflow behaviour) */
+/* a flow has grown: it is the one to drop from if it is longer now than the one overflow() keeps */
+static void note_fat(struct aqm *q, u32 fi)
+{
+	u32 bytes = q->flow[fi].bytes;
+
+	if (bytes > q->fat_max)
+		q->fat_max = bytes;
+	if (q->fat != NONE && bytes > q->flow[q->fat].bytes)
+		q->fat = fi;
+}
+
+/*
+ * The longest flow by bytes loses its head frame (fq_codel's overflow behaviour). Looking for it takes about 1000
+ * instructions, too many for every frame of an overload, so the flow found stays the one to drop from until it has
+ * lost a quarter of its bytes. Flows only grow in aqm_enqueue(), where a flow that gets longer than this one takes its
+ * place (note_fat()). So the flow that loses a frame holds at least three quarters of what the longest holds.
+ */
 static void overflow(struct aqm *q)
 {
-	u32 i, best = NONE, most = 0, id;
+	u32 i, id;
 
-	for (i = 0; i < AQM_NFLOW; i++)
-		if (q->flow[i].bytes > most) {
-			most = q->flow[i].bytes;
-			best = i;
-		}
-	if (best == NONE)
-		return;
-	id = pop(q, &q->flow[best]);
+	if (q->fat == NONE || q->flow[q->fat].bytes < q->fat_max - (q->fat_max >> 2)) {
+		q->fat = NONE;
+		q->fat_max = 0;
+		for (i = 0; i < AQM_NFLOW; i++)
+			if (q->flow[i].bytes > q->fat_max) {
+				q->fat_max = q->flow[i].bytes;
+				q->fat = i;
+			}
+		if (q->fat == NONE)
+			return;
+	}
+	id = pop(q, &q->flow[q->fat]);
 	if (id != NONE)
 		drop(q, id, DR_OVER);
 }
@@ -267,6 +289,7 @@ void aqm_enqueue(struct aqm *q, u32 id, u32 fi, u32 hi, u32 now)
 			f->tail = id;
 			f->bytes += p->len;
 			f->bytes -= o->len;
+			note_fat(q, fi % AQM_NFLOW);
 			o->next = NONE;
 			q->st.backlog++;	/* drop() takes the replaced one off again */
 			drop(q, t, DR_ACK);
@@ -288,6 +311,7 @@ void aqm_enqueue(struct aqm *q, u32 id, u32 fi, u32 hi, u32 now)
 	q->st.backlog++;
 	if (q->st.backlog > q->st.max_backlog)
 		q->st.max_backlog = q->st.backlog;
+	note_fat(q, fi % AQM_NFLOW);
 
 	if (!f->list) {
 		struct aqm_host *h = &q->host[hi];

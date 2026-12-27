@@ -262,6 +262,73 @@ static void t_overflow(void)
 	CHECK(seen1, "thin flow kept");
 }
 
+/* overflow with many flows that grow and shrink: every frame dropped comes from a flow with 3/4 of the longest */
+static void t_overfat(void)
+{
+	u32 rnd = 1, i, k, id, bytes[AQM_NFLOW] = { 0 }, drops = 0, bad = 0, freel[AQM_NPKT], nf = 0;
+
+	setup(31, 300, 0);
+	for (i = 0; i < AQM_NPKT; i++)
+		freel[nf++] = i;
+	for (i = 0; i < 200000; i++) {
+		u32 fl, len, most = 0;
+
+		rnd = rnd * 1103515245u + 12345u;
+		/* some flows send more than others, which ones changes with time */
+		fl = (rnd >> 16) % 3 ? ((rnd >> 18) % 7 + i / 5000) % AQM_NFLOW : (rnd >> 18) % AQM_NFLOW;
+		len = (rnd >> 28) < 4 ? 66 : 1514;
+		if ((rnd >> 8) % 8) {
+			id = freel[--nf];
+			ndropped = 0;
+			put(id, fl, fl % 5, len, 0, i);
+			bytes[fl] += len;
+			for (k = 0; k < AQM_NFLOW; k++)
+				if (bytes[k] > most)
+					most = bytes[k];
+			for (k = 0; k < ndropped; k++) {
+				u32 d = QP(&Q, dropped[k])->sig;
+
+				if (bytes[d] < most - most / 4)
+					bad++;
+				bytes[d] -= QP(&Q, dropped[k])->len;
+				freel[nf++] = dropped[k];
+				drops++;
+			}
+		} else {
+			id = aqm_dequeue(&Q, i);
+			if (id != AQM_NONE) {
+				bytes[QP(&Q, id)->sig] -= QP(&Q, id)->len;
+				freel[nf++] = id;
+			}
+		}
+	}
+	CHECK(drops > 100000 && !bad, "%u drops, %u from a flow that is not among the longest", drops, bad);
+	CHECK(Q.st.backlog <= 300, "backlog %u", Q.st.backlog);
+}
+
+/* a longer ACK that replaces one makes its flow longer too: the overflow has to see it */
+static void t_overack(void)
+{
+	u32 i;
+
+	setup(31, 7, 1);
+	for (i = 0; i < 3; i++)
+		put(10 + i, 2, 1, 1300, 0, 0);
+	putack(13, 2, 0x1, 1, 1);
+	QP(&Q, 13)->len = 54;
+	Q.flow[2].bytes = 3 * 1300 + 54;
+	for (i = 0; i < 4; i++)
+		put(i, 1, 1, 1000, 0, 0);
+	CHECK(ndropped == 1 && dropped[0] == 0, "first overflow drops the head of the longest flow");
+	QP(&Q, 14)->len = 114;
+	QP(&Q, 14)->flags = PF_PACK;
+	QP(&Q, 14)->ack = 2;
+	QP(&Q, 14)->sig = QP(&Q, 13)->sig;
+	aqm_enqueue(&Q, 14, 2, 1, 0);
+	put(20, 3, 1, 66, 0, 0);
+	CHECK(dropped[ndropped - 1] == 10, "the flow that grew by an ACK loses the frame, not %u", dropped[ndropped - 1]);
+}
+
 /* above 3/4 of the cap: the ECN flow with at least its share gets its head marked once; others, non-ECT, L4S not */
 static void t_overmark(void)
 {
@@ -590,6 +657,8 @@ int main(void)
 		t_l4s();
 		t_ackf();
 		t_overflow();
+		t_overfat();
+		t_overack();
 		t_overmark();
 		t_overdrop();
 		t_parse();

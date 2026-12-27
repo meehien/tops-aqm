@@ -102,6 +102,7 @@ struct aqm {
 	struct aqm_host host[AQM_NHOST];
 	u16 hhead, htail;
 	u32 nflows;	/* flows holding at least one frame */
+	u32 fat, fat_max;	/* overflow(): the flow to drop from, and no other flow held more bytes than this */
 	u32 ackf;	/* ACK filter on for this direction */
 	const struct aqm_cfg *cfg;
 	struct aqm_stats st;
