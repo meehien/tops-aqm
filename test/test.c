@@ -509,25 +509,26 @@ static void t_ce(void)
 }
 
 /*
- * pacer: a sender that always has a 1514-byte frame waiting and checks every 1000 cycles sends exactly
- * rate * time / (1538 * 8) frames, give or take the burst (2 frames) and one check interval.
+ * pacer: a sender that always has a 1514-byte frame waiting and checks every step cycles sends exactly
+ * rate * time / (1538 * 8) frames, give or take the burst (up to 9 frames) and one check interval.
  */
-static void t_pacer(u32 kbps)
+static void t_pacer(u32 kbps, u32 step)
 {
 	struct pacer p;
-	u32 now = 123456789u, end = now + 800u * 1000u * 1000u, frames = 0;	/* one second */
+	u32 now = 123456789u, end = now + 800u * 1000u * 1000u, frames = 0, slack;	/* one second */
 	double want = kbps * 1000.0 / (1538 * 8);
 
 	pacer_init(&p, kbps, now);
-	for (; (s32)(end - now) > 0; now += 1000) {
+	for (; (s32)(end - now) > 0; now += step) {
 		pacer_tick(&p, now);
 		while (pacer_may_send(&p)) {
 			pacer_sent(&p, 1538);
 			frames++;
 		}
 	}
-	CHECK(frames >= want - 1 && frames <= want + 3, "pacer %u kbit/s: %u frames in 1 s, want %.1f", kbps,
-	      frames, want);
+	slack = 1 + (p.burst >> 16) / 1538;
+	CHECK(frames >= want - 1 - want * step / 800e6 && frames <= want + slack,
+	      "pacer %u kbit/s, every %u cycles: %u frames in 1 s, want %.1f", kbps, step, frames, want);
 }
 
 /*
@@ -594,12 +595,15 @@ int main(void)
 		t_parse();
 		t_ce();
 		t_short();
-		t_pacer(100);
-		t_pacer(1000);
-		t_pacer(12345);
-		t_pacer(100000);
-		t_pacer(2200000);
-		t_pacer(10000000);
+		t_pacer(100, 1000);
+		t_pacer(1000, 1000);
+		t_pacer(12345, 1000);
+		t_pacer(100000, 1000);
+		t_pacer(2200000, 1000);
+		t_pacer(10000000, 1000);
+		t_pacer(1000000, 19000);	/* a slow round: two frames at 1 Gbit/s are 19687 cycles */
+		t_pacer(5000000, 7000);
+		t_pacer(10000000, 7000);
 	}
 	printf("%d checks, %d failed\n", checks, fails);
 	return fails != 0;

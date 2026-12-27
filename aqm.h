@@ -127,19 +127,26 @@ u32 aqm_flush_one(struct aqm *q);
  * bytes per second over 800e6 cycles per second, times 65536. Each cycle adds the integer part rq, and the remainder
  * rem accumulates in acc until it makes a whole token (per 25000), so the long-run rate is exact. Time is added in
  * chunks for which no product leaves 32 bits (chunk * rq < 2^30, chunk * rem < 2^31), and only until the bucket is
- * full (two frames of 1538 bytes on the wire), so a long idle gap costs at most a few hundred chunks.
+ * full, so a long idle gap costs at most a few hundred chunks. The bucket holds PACER_US of the rate, and at least two
+ * frames of 1538 bytes on the wire: time beyond a full bucket is lost, and at 10 Gbit/s two frames are only 1970
+ * cycles, less than a scheduler round that takes in a few frames. It has to stay below 2^14 bytes (2^30 tokens), so
+ * that a full bucket plus one chunk fits in an s32; 10 us at 10 Gbit/s are 12500 bytes.
  */
-#define PACER_BURST	((s32)(2u * 1538u * 65536u))
+#define PACER_US	10u
+#define PACER_MIN	(2u * 1538u)
+#define PACER_MAX	16383u
 
 struct pacer {
 	u32 rate;	/* kbit/s, 0 = no pacing */
 	u32 rq, rem, acc, chunk;
-	s32 tokens;
+	s32 tokens, burst;
 	u32 last;
 };
 
 static inline void pacer_init(struct pacer *p, u32 rate_kbps, u32 now)
 {
+	u32 burst = rate_kbps / 8000u * PACER_US;	/* bytes */
+
 	p->rate = rate_kbps;
 	p->rq = (rate_kbps * 256u) / 25000u;	/* rate_kbps <= 10^7: the product stays below 2^32 */
 	p->rem = (rate_kbps * 256u) % 25000u;
@@ -147,6 +154,11 @@ static inline void pacer_init(struct pacer *p, u32 rate_kbps, u32 now)
 	p->chunk = 85899;			/* 85899 * 24999 < 2^31 */
 	if (p->rq && 0x40000000u / p->rq < p->chunk)
 		p->chunk = 0x40000000u / p->rq;
+	if (burst < PACER_MIN)
+		burst = PACER_MIN;
+	if (burst > PACER_MAX)
+		burst = PACER_MAX;
+	p->burst = (s32)(burst << 16);
 	p->tokens = 0;
 	p->last = now;
 }
@@ -158,7 +170,7 @@ static inline void pacer_tick(struct pacer *p, u32 now)
 	p->last = now;
 	if (!p->rate)
 		return;
-	while (dt && p->tokens < PACER_BURST) {
+	while (dt && p->tokens < p->burst) {
 		u32 c = dt < p->chunk ? dt : p->chunk;
 
 		p->tokens += (s32)(c * p->rq);
@@ -169,8 +181,8 @@ static inline void pacer_tick(struct pacer *p, u32 now)
 		}
 		dt -= c;
 	}
-	if (p->tokens > PACER_BURST)
-		p->tokens = PACER_BURST;
+	if (p->tokens > p->burst)
+		p->tokens = p->burst;
 }
 
 static inline s32 pacer_may_send(const struct pacer *p)
