@@ -33,7 +33,7 @@ struct meta {
 	u8 pad;
 };
 
-u32 rdw(u32 addr);	/* provided by the caller (target: volatile load; tests: memory) */
+static inline u32 rdw(u32 addr);	/* provided by the caller (target: load; tests: memory) */
 
 static inline u32 fw(struct frame *f, u32 k)
 {
@@ -76,28 +76,12 @@ static inline u32 mix(u32 x)
 	return x;
 }
 
-/*
- * dir_up: the frame goes to the WAN (host = source address), else from it (host = destination). tops_entry: the
- * device stamped into the PPE entry by the kernel (1..63, 0 = none), used for IPv4 upload whose source is the WAN
- * address after NAT. foe: the FOE hash from RX w3.
- */
-static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe, struct meta *m)
+/* classify() from the IP header at off on; inlined into it twice, so that for frames without a VLAN tag off is constant */
+static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u32 et, u32 off, u32 dir_up,
+							      u32 tops_entry, struct meta *m)
 {
-	u32 off = 12, et, n, l4 = 0, proto = 0, paylen = 0, hk = 0, sport = 0, dport = 0, sa, da;
+	u32 n, l4 = 0, proto = 0, paylen = 0, hk = 0, sport = 0, dport = 0, sa, da;
 
-	m->ack = 0;
-	m->flags = 0;
-	m->l3 = 0;
-	m->ip = 0;
-	m->host = 0;
-	m->sig = foe & 0xffff;
-	m->flow = (foe ^ (foe >> 8)) % AQM_NFLOW;
-	et = fbe16(f, off);
-	for (n = 0; n < 2 && (et == 0x8100 || et == 0x88a8); n++) {
-		off += 4;
-		et = fbe16(f, off);
-	}
-	off += 2;
 	if (et == 0x0800) {
 		u32 ihl = (fb(f, off) & 0xf) * 4, tot = fbe16(f, off + 2), frag = fbe16(f, off + 6) & 0x3fff;
 
@@ -142,8 +126,12 @@ static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe
 	if (proto != 6 && proto != 17)
 		return;
 	if (proto == 6 && l4 + 20 <= 4 * PW) {
-		u32 doff = (fb(f, l4 + 12) >> 4) * 4, flags = fb(f, l4 + 13), o, ok = 1;
+		u32 doff, flags, o, ok = 1;
 
+		if (paylen > 60)	/* more than any TCP header: it carries data */
+			return;
+		doff = (fb(f, l4 + 12) >> 4) * 4;
+		flags = fb(f, l4 + 13);
 		if (doff < 20 || paylen != doff || flags != 0x10 || l4 + doff > 4 * PW)
 			return;
 		/* options: only EOL, NOP and timestamps keep it filterable (no SACK, no window scale changes) */
@@ -170,7 +158,34 @@ static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe
 	}
 }
 
-void wrw(u32 addr, u32 v);	/* provided by the caller */
+/*
+ * dir_up: the frame goes to the WAN (host = source address), else from it (host = destination). tops_entry: the
+ * device stamped into the PPE entry by the kernel (1..63, 0 = none), used for IPv4 upload whose source is the WAN
+ * address after NAT. foe: the FOE hash from RX w3.
+ */
+static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe, struct meta *m)
+{
+	u32 off = 12, et, n;
+
+	m->ack = 0;
+	m->flags = 0;
+	m->l3 = 0;
+	m->ip = 0;
+	m->host = 0;
+	m->sig = foe & 0xffff;
+	m->flow = (foe ^ (foe >> 8)) % AQM_NFLOW;
+	et = fbe16(f, off);
+	for (n = 0; n < 2 && (et == 0x8100 || et == 0x88a8); n++) {
+		off += 4;
+		et = fbe16(f, off);
+	}
+	if (!n)
+		classify_l3(f, et, 14, dir_up, tops_entry, m);
+	else
+		classify_l3(f, et, off + 2, dir_up, tops_entry, m);
+}
+
+static inline void wrw(u32 addr, u32 v);	/* provided by the caller */
 
 static inline void wb(u32 base, u32 off, u32 v)
 {

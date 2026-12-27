@@ -15,8 +15,8 @@ static int fails, checks;
 
 /* --- memory for parse.h ---------------------------------------------------------------------------------------- */
 static unsigned char mem[1 << 16];
-u32 rdw(u32 a) { u32 v; memcpy(&v, mem + a, 4); return v; }
-void wrw(u32 a, u32 v) { memcpy(mem + a, &v, 4); }
+static inline u32 rdw(u32 a) { u32 v; memcpy(&v, mem + a, 4); return v; }
+static inline void wrw(u32 a, u32 v) { memcpy(mem + a, &v, 4); }
 
 /* --- engine harness -------------------------------------------------------------------------------------------- */
 static struct aqm Q;

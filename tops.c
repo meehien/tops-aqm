@@ -327,14 +327,16 @@ static inline void wdt_kick(u32 core, u32 *last)
 	}
 }
 
-u32 rdw(u32 a)
+/* for parse.h: no barrier, the one after the descriptor's DDONE (or the head copy's end) stands before these reads */
+static inline u32 rdw(u32 a)
 {
-	return rd(a);
+	return rdp(a);
 }
 
-void wrw(u32 a, u32 v)
+static inline void wrw(u32 a, u32 v)
 {
 	wr(a, v);
+	memw();		/* set_ce() and pad_head() read the word again */
 }
 
 static void to_host(u32 core, u32 msg1, u32 msg2)
@@ -388,6 +390,7 @@ static u32 hp_copy(u32 src, u32 dst, u32 len)
 			return 1;
 		}
 	wr(ch + HP_CLRIRQ, 1);
+	memw();			/* before the reads of the copy */
 	return 0;
 }
 #endif
