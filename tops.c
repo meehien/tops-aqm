@@ -662,7 +662,8 @@ static void rx_core(u32 c, u32 *wl)
 					/* the IP header's offset (14, 18 or 22) in flags 7:6, for the scheduler's CE marks */
 					wrp(e + 8, m.flags | (m.l3 ? ((m.l3 - 14u) / 4) << 6 : 0) | (dest << 8) |
 						   (((w3 >> 8) & 0xf) << 12) | (byp ? E_BYP : 0) | (seq[k] << E_SEQ));
-					wrp(e + 12, m.ack);
+					if (m.flags & PF_PACK)
+						wrp(e + 12, m.ack);
 					qh[dir]++;
 					if (dir)
 						down++;
@@ -901,8 +902,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 				nxt[c] = rdp(RXQ(c, d) + (rt[c] % QN) * 16 + 8);
 		}
 		for (got = 0;; got++) {
-			u32 e, w0, w1, w2, ack, id, tx, qid;
-			struct aqm_pkt *p;
+			u32 e, w0, w1, w2, id, tx, qid;
+			struct aqm_pkt p;
 
 			c = order ? came_first(nxt[0], nxt[1]) : rt[0] == h[0];
 			if (rt[c] == h[c])	/* nothing left, or the core with the next frame is not done with it */
@@ -911,7 +912,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			w0 = rdp(e);
 			w1 = rdp(e + 4);
 			w2 = nxt[c];
-			ack = rdp(e + 12);
+			if (w2 & PF_PACK)
+				p.ack = rdp(e + 12);
 			rt[c]++;
 			nxt[c] = rt[c] != h[c] ? rdp(RXQ(c, d) + (rt[c] % QN) * 16 + 8) : upto[c];
 			id = w0 & 0xffff;
@@ -939,13 +941,9 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 				byp++;
 				continue;
 			}
-			p = QP(q, id);
-			p->len = w0 >> 16;
-			p->flags = w2;
-			p->ack = ack;
-			p->sig = w1 >> 16;
-			p->tx = tx;
-			aqm_enqueue(q, id, w1 & 0xff, (w1 >> 8) & 0xff, now);
+			p.w0 = w0;
+			p.w3 = w1 >> 16 | (w2 & 0xff) << 16 | tx << 24;
+			aqm_enqueue(q, id, &p, w1 & 0xff, (w1 >> 8) & 0xff, now);
 		}
 		wr(RXQ_T(0, d), rt[0]);
 		wr(RXQ_T(1, d), rt[1]);
@@ -971,18 +969,18 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			id = aqm_dequeue(q, now);
 			if (id == AQM_NONE)
 				break;
-			if (QP(q, id)->flags & PF_MARK) {
+			if (q->cur.flags & PF_MARK) {
 				/* on the head copy in DRAM mode, which then goes back over the frame's head */
-				set_ce(HDR(id), 14 + 4 * (QP(q, id)->flags >> 6), QP(q, id)->flags & PF_V6);
+				set_ce(HDR(id), 14 + 4 * (q->cur.flags >> 6), q->cur.flags & PF_V6);
 				if (POOL->dram && hp_copy(HDR(id), PKT(id), WBLEN))
 					hperr++;
 			}
 			e = TXQ(d) + (th % QN) * 8;
-			wrp(e, id | ((u32)QP(q, id)->len << 16));
-			wrp(e + 4, QP(q, id)->tx);
+			wrp(e, id | ((u32)q->cur.len << 16));
+			wrp(e + 4, q->cur.tx);
 			th++;
 			sent++;
-			pacer_sent(&pc, QP(q, id)->len + oh);
+			pacer_sent(&pc, q->cur.len + oh);
 		}
 		if (q->st.backlog && !pacer_may_send(&pc))
 			pacewait++;
@@ -1024,8 +1022,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		if (id == AQM_NONE)
 			break;
 		e = TXQ(d) + (th % QN) * 8;
-		wr(e, id | ((u32)QP(q, id)->len << 16));
-		wr(e + 4, QP(q, id)->tx);
+		wr(e, id | ((u32)q->cur.len << 16));
+		wr(e + 4, q->cur.tx);
 		th++;
 		memw();
 		wr(TXQ_H(d), th);

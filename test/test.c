@@ -47,12 +47,9 @@ static void setup(u32 feat, u32 cap, u32 ackf)
 
 static void put(u32 id, u32 flow, u32 host, u32 len, u32 flags, u32 now)
 {
-	QP(&Q, id)->len = len;
-	QP(&Q, id)->flags = flags;
-	QP(&Q, id)->ack = 0;
-	QP(&Q, id)->sig = flow;
-	QP(&Q, id)->tx = 0;
-	aqm_enqueue(&Q, id, flow, host, now);
+	struct aqm_pkt p = { .len = len, .sig = flow, .flags = flags };
+
+	aqm_enqueue(&Q, id, &p, flow, host, now);
 }
 
 static void t_law(void)
@@ -153,7 +150,7 @@ static void t_codel(int ecn)
 			u32 before = ndropped;
 
 			out = aqm_dequeue(&Q, now);
-			if (out != AQM_NONE && (QP(&Q, out)->flags & PF_MARK)) {
+			if (out != AQM_NONE && (Q.cur.flags & PF_MARK)) {
 				nmark++;
 				if (!first)
 					first = t;
@@ -190,21 +187,19 @@ static void t_l4s(void)
 	put(2, 9, 1, 1514, 1, 0);
 	put(3, 9, 1, 1514, 3, 0);
 	out = aqm_dequeue(&Q, 500 * MHZ);
-	CHECK(out == 1 && !(QP(&Q, 1)->flags & PF_MARK), "below step: no mark");
+	CHECK(out == 1 && !(Q.cur.flags & PF_MARK), "below step: no mark");
 	out = aqm_dequeue(&Q, 1500 * MHZ);
-	CHECK(out == 2 && (QP(&Q, 2)->flags & PF_MARK), "above step: mark");
+	CHECK(out == 2 && (Q.cur.flags & PF_MARK), "above step: mark");
 	out = aqm_dequeue(&Q, 200000 * MHZ);
-	CHECK(out == 3 && !(QP(&Q, 3)->flags & PF_MARK) && Q.st.drop_codel == 0, "CE stays, no drop");
+	CHECK(out == 3 && !(Q.cur.flags & PF_MARK) && Q.st.drop_codel == 0, "CE stays, no drop");
 	CHECK(Q.st.mark_l4s == 1, "l4s marks %u", Q.st.mark_l4s);
 }
 
 static void putack(u32 id, u32 flow, u32 sig, u32 ack, u32 pack)
 {
-	QP(&Q, id)->len = 66;
-	QP(&Q, id)->flags = pack ? PF_PACK : 0;
-	QP(&Q, id)->ack = ack;
-	QP(&Q, id)->sig = sig;
-	aqm_enqueue(&Q, id, flow, 1, 0);
+	struct aqm_pkt p = { .len = 66, .ack = ack, .sig = sig, .flags = pack ? PF_PACK : 0 };
+
+	aqm_enqueue(&Q, id, &p, flow, 1, 0);
 }
 
 static void t_ackf(void)
@@ -297,7 +292,8 @@ static void t_overfat(void)
 		} else {
 			id = aqm_dequeue(&Q, i);
 			if (id != AQM_NONE) {
-				bytes[QP(&Q, id)->sig] -= QP(&Q, id)->len;
+				bad += Q.cur.w3 != QP(&Q, id)->w3 || Q.cur.len != QP(&Q, id)->len;
+				bytes[Q.cur.sig] -= Q.cur.len;
 				freel[nf++] = id;
 			}
 		}
@@ -309,6 +305,7 @@ static void t_overfat(void)
 /* a longer ACK that replaces one makes its flow longer too: the overflow has to see it */
 static void t_overack(void)
 {
+	struct aqm_pkt p = { .len = 114, .ack = 2, .flags = PF_PACK };
 	u32 i;
 
 	setup(31, 7, 1);
@@ -320,11 +317,8 @@ static void t_overack(void)
 	for (i = 0; i < 4; i++)
 		put(i, 1, 1, 1000, 0, 0);
 	CHECK(ndropped == 1 && dropped[0] == 0, "first overflow drops the head of the longest flow");
-	QP(&Q, 14)->len = 114;
-	QP(&Q, 14)->flags = PF_PACK;
-	QP(&Q, 14)->ack = 2;
-	QP(&Q, 14)->sig = QP(&Q, 13)->sig;
-	aqm_enqueue(&Q, 14, 2, 1, 0);
+	p.sig = QP(&Q, 13)->sig;
+	aqm_enqueue(&Q, 14, &p, 2, 1, 0);
 	put(20, 3, 1, 66, 0, 0);
 	CHECK(dropped[ndropped - 1] == 10, "the flow that grew by an ACK loses the frame, not %u", dropped[ndropped - 1]);
 }
@@ -346,7 +340,7 @@ static void t_overmark(void)
 	CHECK(Q.st.mark_over == 1 && !(QP(&Q, 100)->flags & PF_MARK), "thin flow marked: %u", Q.st.mark_over);
 	for (i = 0; i < 37; i++) {
 		out = aqm_dequeue(&Q, 1);
-		if (out != AQM_NONE && (QP(&Q, out)->flags & PF_MARK))
+		if (out != AQM_NONE && (Q.cur.flags & PF_MARK))
 			marked++;
 	}
 	CHECK(marked == 1 && Q.nflows == 0 && Q.st.backlog == 0, "dequeued marks %u flows %u", marked, Q.nflows);
@@ -399,7 +393,7 @@ static void t_overdrop(void)
 	/* serve until frame 1 (the guarded head of flow 1) has left; the next frame of flow 1 drops its new head */
 	for (i = 0; i < 4; i++) {
 		out = aqm_dequeue(&Q, 1);
-		if (out != AQM_NONE && (QP(&Q, out)->flags & PF_MARK))
+		if (out != AQM_NONE && (Q.cur.flags & PF_MARK))
 			marked++;
 	}
 	CHECK(Q.flow[1].head != 1, "frame 1 still the head of flow 1");
@@ -407,7 +401,7 @@ static void t_overdrop(void)
 	CHECK(Q.st.mark_over == 2 && dropreason[DR_OVLD] == 2, "after the head left: signals %u drops %u", Q.st.mark_over,
 	      dropreason[DR_OVLD]);
 	while ((out = aqm_dequeue(&Q, 1)) != AQM_NONE)
-		if (QP(&Q, out)->flags & PF_MARK)
+		if (Q.cur.flags & PF_MARK)
 			marked++;
 	CHECK(marked == 0 && Q.st.backlog == 0 && Q.nflows == 0, "marks %u backlog %u flows %u", marked, Q.st.backlog,
 	      Q.nflows);

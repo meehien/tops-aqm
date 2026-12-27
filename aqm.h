@@ -40,14 +40,28 @@ typedef unsigned char u8;
 #define DR_ACK		2
 #define DR_OVLD		3	/* overload signal as a drop (F_OVLD_DROP), counted in mark_over */
 
+/*
+ * The record of a queued frame. With DRAM buffers the records lie in the packet SRAM, where a read costs a core about
+ * 33 cycles whatever its size, so the engine moves whole words and each of them once per frame.
+ */
 struct aqm_pkt {
-	u16 next;
-	u16 len;
+	union {
+		struct {
+			u16 next;
+			u16 len;
+		};
+		u32 w0;
+	};
 	u32 ts;		/* enqueue time */
-	u32 ack;	/* TCP ack number of a pure ACK */
-	u16 sig;	/* flow signature (FOE hash ^ ports), ACK filter only */
-	u8 flags;
-	u8 tx;		/* opaque for the caller (final port, QID) */
+	u32 ack;	/* TCP ack number of a pure ACK; not valid without PF_PACK */
+	union {
+		struct {
+			u16 sig;	/* flow signature (FOE hash ^ ports), ACK filter only */
+			u8 flags;
+			u8 tx;		/* opaque for the caller (final port, QID) */
+		};
+		u32 w3;
+	};
 };
 
 struct aqm_flow {
@@ -98,6 +112,7 @@ struct aqm {
 	struct aqm_pkt pkt[AQM_NPKT];	/* the records, unless aqm_pool() put them elsewhere */
 	unsigned char *pbase;		/* record of packet id at pbase + (id << pshift) */
 	u32 pshift, npkt;
+	struct aqm_pkt cur;		/* copy of the record of the frame aqm_dequeue() returned last */
 	struct aqm_flow flow[AQM_NFLOW];
 	struct aqm_host host[AQM_NHOST];
 	u16 hhead, htail;
@@ -115,12 +130,15 @@ struct aqm {
 
 void aqm_cfg_law(struct aqm_cfg *c);
 void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(void *, u32, u32), void *ctx);
-/* the caller fills pkt[id].len, .flags, .ack, .sig, .tx first */
 void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n);
-void aqm_enqueue(struct aqm *q, u32 id, u32 flow, u32 host, u32 now);
-/* next frame to send, or AQM_NONE; PF_MARK set in its flags when it must leave with CE */
+/* the caller fills p->len, .flags, .ack (with PF_PACK), .sig and .tx; the rest of *p is overwritten */
+void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 flow, u32 host, u32 now);
+/*
+ * next frame to send, or AQM_NONE; its record is in q->cur until the next call of one of these functions, PF_MARK set
+ * in the flags when it must leave with CE
+ */
 u32 aqm_dequeue(struct aqm *q, u32 now);
-/* everything still queued, without AQM (stop) */
+/* everything still queued, without AQM (stop); q->cur as above, but without the time */
 u32 aqm_flush_one(struct aqm *q);
 
 /*
