@@ -14,6 +14,7 @@ typedef unsigned char u8;
 
 #define AQM_NPKT	704	/* packet ids 0..703 (682 buffers used) */
 #define AQM_NFLOW	256
+#define AQM_WAYS	32	/* places where a flow may lie, from its hash on: aqm_place() */
 #define AQM_NHOST	64
 #define AQM_NONE	0xffffu
 #define AQM_CTAB	64	/* control law table: interval / sqrt(count), count 1..63 */
@@ -106,15 +107,23 @@ struct aqm_stats {
 	u32 sojourn_max;	/* cycles, since the last read */
 	u32 sojourn_sum;	/* cycles >> 8, since the last read */
 	u32 mark_over;		/* overload signals above three quarters of the cap: CE marks, or drops (F_OVLD_DROP) */
+	u32 moved;		/* aqm_place(): a flow got another place than its hash, because frames waited there */
+	u32 shared;		/* and frames that had to go behind others there, because no place was free */
 };
 
 typedef char aqm_pkt_is_16_bytes[sizeof(struct aqm_pkt) == 16 ? 1 : -1];
+/* the masks in aqm_flow() and aqm_place() */
+typedef char aqm_ways_fit[AQM_WAYS <= 32 && !(AQM_WAYS & (AQM_WAYS - 1)) && !(AQM_NFLOW % 32) ? 1 : -1];
 struct aqm {
 	struct aqm_pkt pkt[AQM_NPKT];	/* the records, unless aqm_pool() put them elsewhere */
 	unsigned char *pbase;		/* record of packet id at pbase + (id << pshift) */
 	u32 pshift, npkt;
 	struct aqm_pkt cur;		/* copy of the record of the frame aqm_dequeue() returned last */
 	struct aqm_flow flow[AQM_NFLOW];
+	/* of the flow that has this place, or had it last: aqm_flow(). The first ones again at the end, for aqm_place() */
+	u16 tag[AQM_NFLOW + AQM_WAYS - 1];
+	u32 guests[AQM_NFLOW / 32];	/* one bit per place: other flows share it until it is empty */
+	u32 idle[AQM_NFLOW / 32];	/* one bit per place: its flow is on no list, so another may have it */
 	struct aqm_host host[AQM_NHOST];
 	u16 hhead, htail;
 	u16 kept, kept_tail;	/* flows taken off their host, because their station is held */
@@ -159,6 +168,22 @@ static inline u32 aqm_room(u32 pool, u32 queued, u32 others)
 void aqm_cfg_law(struct aqm_cfg *c);
 void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(void *, u32, u32), void *ctx);
 void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n);
+/* aqm_flow() when the flow does not lie at its hash */
+u32 aqm_place(struct aqm *q, u32 hash, u32 tag);
+/*
+ * the place of the flow with this hash and signature (both from parse.h), for aqm_station() and aqm_enqueue() of its
+ * next frame. No other flow has it as long as frames of this one wait, unless AQM_WAYS places in a row are in use.
+ *
+ * The tag of a place holds the upper bits of the signature and the lower ones of the hash. No two hashes that differ by
+ * less than AQM_WAYS have these in common, so two flows are only taken for one if their hash is the same, too, and then
+ * all their frames go the same way.
+ */
+static inline u32 aqm_flow(struct aqm *q, u32 hash, u32 sig)
+{
+	hash %= AQM_NFLOW;
+	sig = (sig & (0x10000 - AQM_WAYS)) | hash % AQM_WAYS;
+	return q->tag[hash] == sig ? hash : aqm_place(q, hash, sig);
+}
 /* the caller fills p->len, .flags, .ack (with PF_PACK), .sig and .tx; the rest of *p is overwritten */
 void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 flow, u32 host, u32 now);
 /* moves the CoDel clock on; every aqm_dequeue() does, and the caller at least every 5 s while the queue is empty */

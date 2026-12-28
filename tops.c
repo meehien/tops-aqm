@@ -525,6 +525,8 @@ static u32 rx_words_late(u32 d)
 #define S_SC_MARKOVER	16	/* CE marks above three quarters of the cap (aqm_stats.mark_over) */
 #define S_SC_HPERR	17	/* DRAM mode: write-backs of a marked head not done in time (frame sent unmarked) */
 #define S_SC_LOOPS	18
+#define S_SC_MOVED	19	/* aqm_stats.moved and .shared: only where frames waited */
+#define S_SC_SHARED	20
 /* download scheduler: CFG->sta_us, "STA1", then struct sta_stats, and the station that was held last: */
 #define S_SC_STA	32
 #define S_SC_STATAG	33
@@ -1182,7 +1184,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	aqm_init(q, ac, CFG->feat & (d ? F_ACKF_DOWN : F_ACKF_UP), on_drop, &sc);
 	if (POOL->dram)		/* 4096 records do not fit in the DTCM: in the packet SRAM, shared by both schedulers */
 		aqm_pool(q, (void *)DREC, 4, DNID);
-	for (k = 0; k <= S_SC_LOOPS; k++)
+	for (k = 0; k <= S_SC_SHARED; k++)
 		wr(st + 4 * k, 0);
 	wr(st + 4 * S_SC_RATE, rate);
 	pacer_init(&pc, rate, ccount());
@@ -1235,7 +1237,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 				nxt[c] = rdp(RXQ(c, d) + (rt[c] % QN) * 16 + 8);
 		}
 		for (got = 0;; got++) {
-			u32 e, w0, w1, w2, id, tx, qid, room = QN - 1;
+			u32 e, w0, w1, w2, id, tx, qid, fi = 0, room = QN - 1;
 			struct aqm_pkt p;
 
 			c = order ? came_first(nxt[0], nxt[1]) : rt[0] == h[0];
@@ -1256,6 +1258,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			qid = qids[tx & 0xf];
 			if (qid != 0xff)
 				tx = (tx & 0xf) | (qid & 0xf) << 4;
+			if (!(w2 & E_BYP))
+				fi = aqm_flow(q, w1 & 0xff, w1 >> 16);
 			if (done && STA_PORTS >> (tx & 0xf) & 1) {
 				u32 s = frame_sta(id, tx & 0xf);
 
@@ -1270,10 +1274,10 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 					if (s)		/* never held, but it is in the chip */
 						sta_sent(STAQ, s, now);
 				} else {
-					aqm_station(q, w1 & 0xff, s);
+					aqm_station(q, fi, s);
 				}
 			} else if (!(w2 & E_BYP)) {
-				aqm_station(q, w1 & 0xff, 0);
+				aqm_station(q, fi, 0);
 			}
 			if (w2 & E_BYP) {
 				/* LAN to LAN: straight to TX, no queue management, no pacing */
@@ -1296,7 +1300,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			}
 			p.w0 = w0;
 			p.w3 = w1 >> 16 | (w2 & 0xff) << 16 | tx << 24;
-			aqm_enqueue(q, id, &p, w1 & 0xff, (w1 >> 8) & 0xff, now);
+			aqm_enqueue(q, id, &p, fi, (w1 >> 8) & 0xff, now);
 		}
 		wr(RXQ_T(0, d), rt[0]);
 		wr(RXQ_T(1, d), rt[1]);
@@ -1367,6 +1371,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			wr(st + 4 * S_SC_BYPASS, byp);
 			wr(st + 4 * S_SC_RATE, rate);
 			wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
+			wr(st + 4 * S_SC_MOVED, q->st.moved);
+			wr(st + 4 * S_SC_SHARED, q->st.shared);
 			wr(st + 4 * S_SC_HPERR, hperr);
 			wr(st + 4 * S_SC_LOOPS, loops);
 			if (done) {
@@ -1428,6 +1434,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		wr(st + 4 * S_SC_BYPASS, byp);
 		wr(st + 4 * S_SC_RATE, rate);
 		wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
+		wr(st + 4 * S_SC_MOVED, q->st.moved);
+		wr(st + 4 * S_SC_SHARED, q->st.shared);
 		wr(st + 4 * S_SC_HPERR, hperr);
 		if (done) {
 			sta_stats(st, &last_sta);

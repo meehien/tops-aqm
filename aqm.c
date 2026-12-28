@@ -69,6 +69,12 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 		f->sta = 0;
 		f->ovl = NONE;
 	}
+	for (i = 0; i < AQM_NFLOW + AQM_WAYS - 1; i++)
+		q->tag[i] = i % AQM_WAYS;
+	for (i = 0; i < AQM_NFLOW / 32; i++) {
+		q->guests[i] = 0;
+		q->idle[i] = ~0u;
+	}
 	for (i = 0; i < AQM_NHOST; i++) {
 		struct aqm_host *h = &q->host[i];
 
@@ -93,6 +99,7 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 	q->st.backlog = q->st.max_backlog = 0;
 	q->st.sojourn_max = q->st.sojourn_sum = 0;
 	q->st.mark_over = 0;
+	q->st.moved = q->st.shared = 0;
 	q->nflows = 0;
 	q->fat = NONE;
 	q->fat_max = 0;
@@ -251,6 +258,50 @@ void aqm_hold(struct aqm *q, u32 stas)
 	}
 }
 
+/* --- the place of a flow ----------------------------------------------------------------------------------------- */
+
+/*
+ * With one fixed place per hash, a small flow has the queue of a large one with a probability of 1/256 for each of
+ * these, and then its latency and its drops. CAKE looks for a free place in the set of 8 that the hash falls into. Here
+ * the places from the hash on are the set, so that a crowd in one set can use the room in the next.
+ *
+ * A place is free when its flow is on no list: then no frame of it waits, and it may go. When it comes back it gets a
+ * place as a new one. So frames cannot overtake others of their flow, with one exception to care for: a flow that
+ * found no free place shares the one at its hash and has no tag there. It must stay as long as its frames may wait
+ * there, also when another place is free by now. guests says so, for all flows with this hash that have no place.
+ *
+ * aqm_dequeue() takes an empty flow off its list only when its turn comes, so on an idle line many places are in use
+ * without a frame. The counters leave these out: nobody waits for anybody there.
+ */
+u32 aqm_place(struct aqm *q, u32 hash, u32 tag)
+{
+	u32 w = hash / 32, b = hash % 32, k, idle;
+
+	for (k = hash + 1; k < hash + AQM_WAYS; k++)
+		if (q->tag[k] == tag)
+			return k % AQM_NFLOW;
+	/* bit k: nothing waits at hash + k */
+	idle = q->idle[w] >> b;
+	if (b)
+		idle |= q->idle[(w + 1) % (AQM_NFLOW / 32)] << (32 - b);
+	idle &= ~0u >> (32 - AQM_WAYS);
+	if (!idle || q->guests[w] >> b & 1) {
+		q->guests[w] |= 1u << b;
+		if (q->flow[hash].qlen)
+			q->st.shared++;
+		return hash;
+	}
+	k = __builtin_ctz(idle);
+	if (k && q->flow[hash].qlen)
+		q->st.moved++;
+	hash = (hash + k) % AQM_NFLOW;
+	q->tag[hash] = tag;
+	if (hash < AQM_WAYS - 1)
+		q->tag[AQM_NFLOW + hash] = tag;
+	q->flow[hash].count = q->flow[hash].lastcount = 0;	/* CoDel starts anew with another flow */
+	return hash;
+}
+
 /* --- enqueue ---------------------------------------------------------------------------------------------------- */
 
 /* a flow has grown: it is the one to drop from if it is longer now than the one overflow() keeps */
@@ -404,6 +455,7 @@ void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 fi, u32 hi, u32 n
 	note_fat(q, fi % AQM_NFLOW);
 
 	if (!f->list) {
+		q->idle[fi % AQM_NFLOW / 32] &= ~(1u << fi % 32);
 		f->host = hi;
 		f->deficit = q->cfg->quantum;
 		flow_start(q, fi % AQM_NFLOW, 1);
@@ -586,10 +638,13 @@ u32 aqm_dequeue(struct aqm *q, u32 now)
 		id = codel_dequeue(q, f, now);
 		if (id == NONE) {
 			flow_pop_head(q, h, list);
-			if (list == 1 && h->old_head != NONE)
+			if (list == 1 && h->old_head != NONE) {
 				flow_append(q, h, fi, 2);	/* fq_codel: an emptied new flow goes to the old list once */
-			else
+			} else {
 				f->list = 0;
+				q->guests[fi / 32] &= ~(1u << fi % 32);
+				q->idle[fi / 32] |= 1u << fi % 32;
+			}
 			continue;
 		}
 		f->deficit -= q->cur.len;

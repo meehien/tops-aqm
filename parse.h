@@ -119,7 +119,7 @@ static inline __attribute__((always_inline)) void classify_l3(struct frame *f, u
 	}
 	n = mix(sa ^ mix(da ^ proto) ^ ((sport << 16) | dport));
 	m->flow = n % AQM_NFLOW;
-	m->sig = (n >> 16) ^ n;
+	m->sig = n >> 16;
 	if (proto != 6 && proto != 17)
 		return;
 	if (proto == 6 && l4 + 20 <= 4 * PW && l4 + 20 <= f->len) {
@@ -182,7 +182,7 @@ static inline __attribute__((always_inline)) void classify_v4(struct frame *f, u
 	}
 	n = mix(sa ^ mix(da ^ proto) ^ ports);
 	m->flow = n % AQM_NFLOW;
-	m->sig = (n >> 16) ^ n;
+	m->sig = n >> 16;
 	if (proto != 6 || f->len > 14 + 20 + 60)
 		return;
 	w4 = fw(f, 4);

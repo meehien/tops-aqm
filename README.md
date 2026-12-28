@@ -100,12 +100,18 @@ address. IPv4 uploads already carry the WAN address after NAT, which is why for 
 that the kernel writes into the PPE entry (BPI-Router-Linux #74).
 
 The schedulers keep all their state in their own DTCM. Hosts are served round robin with a quantum of 1514 bytes,
-and inside a host its flows use fq_codel's new and old lists. Above three quarters of the cap a flow that holds at
-least its share of the queue gets its head marked CE, if it is ECN capable. This is needed because under bursts from
-the LAN the buffer fills and drains every few ms. CoDel's interval of standing queue never passes in that case, and
-before this mark the overflow drop was the only signal. In one 30 s upload with 8 CUBIC flows there were 5143
-overflow drops and no CE mark. Marking rewrites the IP header: TOS and checksum by RFC 1624 for IPv4, the traffic
-class for IPv6.
+and inside a host its flows use fq_codel's new and old lists.
+
+There are 256 flow queues. A flow gets the one at its hash, or the first free one of the 31 behind it if that is in
+use, so two flows only share a queue while 32 in a row are in use. Words 19 and 20 of a scheduler's counters are how
+often a flow got another queue because frames waited in the one at its hash, and how many frames went behind others
+in a shared one.
+
+Above three quarters of the cap a flow that holds at least its share of the queue gets its head marked CE, if it is
+ECN capable. This is needed because under bursts from the LAN the buffer fills and drains every few ms. CoDel's
+interval of standing queue never passes in that case, and before this mark the overflow drop was the only signal. In
+one 30 s upload with 8 CUBIC flows there were 5143 overflow drops and no CE mark. Marking rewrites the IP header: TOS
+and checksum by RFC 1624 for IPv4, the traffic class for IPv6.
 
 Some ISPs clear the ECN field of outgoing packets. On such a line no upload mark reaches the receiver. The sender
 therefore never slows down on one, which leaves the upload queue at the cap. I measured this on an R4 Pro whose ISP
