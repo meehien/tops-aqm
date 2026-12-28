@@ -668,7 +668,8 @@ static void t_parse(void)
 	static const unsigned char ts[12] = { 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2 };
 	static const unsigned char sack[12] = { 1, 1, 5, 10, 0, 0, 0, 1, 0, 0, 0, 2 };
 	struct meta m, m2;
-	u32 len, i;
+	static u32 who[512];
+	u32 len, i, k, same;
 
 	len = build(0, 0, 0, 0x02, 6, 0x10, 0, ts, 12);
 	parse_one(0, len, 1, 0, &m);
@@ -748,6 +749,16 @@ static void t_parse(void)
 	mem[14 + 20 + 1] ^= 1;	/* other source port */
 	parse_one(0, len, 1, 0, &m2);
 	CHECK(m.flow != m2.flow || m.sig != m2.sig, "another port, another flow or signature");
+	/* ports that go up together: flow and the upper bits of the signature still tell nearly all flows apart */
+	for (i = same = 0; i < 512; i++) {
+		mem[14 + 20] = mem[14 + 22] = (4096 + i) >> 8;
+		mem[14 + 21] = mem[14 + 23] = i;
+		parse_one(0, len, 1, 0, &m);
+		who[i] = m.flow << 16 | (m.sig & (0x10000 - AQM_WAYS));
+		for (k = 0; k < i; k++)
+			same += who[k] == who[i];
+	}
+	CHECK(same < 3, "%u pairs of 512 flows look the same", same);
 	/* not IP */
 	memset(mem, 0, 64);
 	mem[12] = 0x88;
@@ -1001,6 +1012,276 @@ static void t_pacer_rate(u32 lo, u32 hi)
 	pacer_rate(&p, 0);
 	pacer_rate(&p, lo);
 	CHECK(!p.tokens, "pacer: a full bucket from before rate 0, %d tokens", p.tokens);
+}
+
+/* --- aqm_flow(): a place for each flow --------------------------------------------------------------------------- */
+
+static u32 flow_at(u32 hash, u32 f)
+{
+	return aqm_flow(&Q, hash, f * AQM_WAYS);	/* the lower bits of a signature do not count */
+}
+
+/* a small flow with the hash of a large one that offers twice the rate: no wait and no loss, as with another hash */
+static void t_flow_small(void)
+{
+	static u32 pool[AQM_NPKT], of[AQM_NPKT], at[AQM_NPKT];
+	u32 i, k, n = 0, id, fi, drops = 0, got = 0, lost = 0, worst = 0, now = 0;
+
+	setup(F_HOSTS, 300, 0);
+	for (i = 0; i < AQM_NPKT; i++)
+		pool[n++] = i;
+	for (i = 0; i < 40000; i++) {
+		now += 100 * MHZ;
+		for (k = 0; k < 2; k++) {
+			struct aqm_pkt p = { .len = k ? 200 : 1514, .sig = 0x100 + k };
+
+			if (k && i % 50)
+				continue;
+			id = pool[--n];
+			of[id] = k;
+			at[id] = now;
+			fi = flow_at(7, 1 + k);
+			CHECK_QUIET(fi == 7 + k, "flow %u at %u", k, fi);
+			aqm_enqueue(&Q, id, &p, fi, k, now);
+			while (drops != ndropped) {
+				id = dropped[drops++ % AQM_NPKT];
+				lost += of[id];
+				pool[n++] = id;
+			}
+		}
+		if (i & 1)
+			continue;
+		id = aqm_dequeue(&Q, now);
+		if (id == AQM_NONE)
+			continue;
+		if (of[id]) {
+			got++;
+			if (now - at[id] > worst)
+				worst = now - at[id];
+		}
+		pool[n++] = id;
+	}
+	CHECK(got == 800 && !lost && worst <= 200 * MHZ, "the small flow: %u of 800, %u lost, up to %u us", got, lost,
+	      worst / MHZ);
+	CHECK(ndropped > 18000 && Q.st.moved == 1 && !Q.st.shared, "%u dropped, %u moved, %u shared", ndropped, Q.st.moved,
+	      Q.st.shared);
+}
+
+/* a place goes to another flow only when nothing waits there, and CoDel's state only stays with the same flow */
+static void t_flow_place(void)
+{
+	struct aqm_pkt p = { .len = 1000, .sig = 1 };
+	u32 i;
+
+	setup(F_HOSTS, 300, 0);
+	CHECK(flow_at(254, 1) == 254, "the first flow is not at its hash");
+	aqm_enqueue(&Q, 0, &p, 254, 0, 0);
+	Q.flow[254].count = Q.flow[254].lastcount = 9;
+	/* the places go on at 0 behind the last one */
+	for (i = 1; i < 4; i++) {
+		p.sig = i + 1;
+		CHECK(flow_at(254, i + 1) == (254 + i) % AQM_NFLOW, "flow %u at %u", i, flow_at(254, i + 1));
+		aqm_enqueue(&Q, i, &p, (254 + i) % AQM_NFLOW, 0, 0);
+	}
+	CHECK(aqm_dequeue(&Q, 0) == 0, "frame 0");
+	/* sent, but the flow is still on a list: aqm_dequeue() has not seen that it is empty */
+	CHECK(!Q.flow[254].qlen && Q.flow[254].list && flow_at(254, 99) == 2, "the place of a flow on a list");
+	CHECK(Q.st.moved == 3, "%u moved, but nothing waited for the last one", Q.st.moved);
+	for (i = 1; i < 4; i++)
+		CHECK(aqm_dequeue(&Q, 0) == i, "frame %u", i);
+	CHECK(aqm_dequeue(&Q, 0) == AQM_NONE && !Q.flow[254].list, "not empty");
+	CHECK(flow_at(254, 1) == 254 && Q.flow[254].count == 9, "the flow does not find its state again");
+	CHECK(flow_at(254, 4) == 1, "a flow away from its hash does not find its place again");
+	CHECK(flow_at(254, 5) == 254 && !Q.flow[254].count && !Q.flow[254].lastcount, "state of another flow");
+	/* neighbours with the same signature */
+	CHECK(flow_at(100, 7) == 100 && flow_at(101, 7) == 101 && flow_at(100, 7) == 100, "one signature");
+	p.sig = 7;
+	aqm_enqueue(&Q, 1, &p, 100, 0, 0);
+	p.sig = 8;
+	aqm_enqueue(&Q, 2, &p, flow_at(100, 8), 0, 0);
+	CHECK(Q.flow[101].qlen == 1 && flow_at(101, 8) == 102, "one signature, away from the hash");
+	CHECK(aqm_dequeue(&Q, 0) == 1 && aqm_dequeue(&Q, 0) == 2 && aqm_dequeue(&Q, 0) == AQM_NONE, "not empty");
+	/* held: on no list of a host, but its frames wait */
+	p.sig = 5;
+	p.tx = 8;
+	aqm_station(&Q, 254, 8);
+	aqm_enqueue(&Q, 0, &p, 254, 0, 0);
+	aqm_hold(&Q, 1u << 8);
+	CHECK(aqm_dequeue(&Q, 0) == AQM_NONE, "a frame for a held station");
+	CHECK(flow_at(254, 6) == 255, "the place of a held flow");
+}
+
+/* more flows with one hash than places: the rest share the first one, and stay until it is empty */
+static void t_flow_guests(void)
+{
+	struct aqm_pkt p = { .len = 100 };
+	u32 i, id;
+
+	setup(F_HOSTS, 300, 0);
+	for (i = 0; i < AQM_WAYS + 2; i++) {
+		u32 fi = flow_at(40, i + 1);
+
+		CHECK(fi == 40 + (i < AQM_WAYS ? i : 0), "flow %u of %u at %u", i, AQM_WAYS, fi);
+		p.sig = i + 1;
+		aqm_enqueue(&Q, i, &p, fi, 0, 0);
+	}
+	CHECK(Q.st.shared == 2 && Q.st.moved == AQM_WAYS - 1, "%u shared, %u moved", Q.st.shared, Q.st.moved);
+	/* two rounds of single frames: all but the first place are empty */
+	for (i = 0; i < AQM_WAYS - 1; i++) {
+		p.sig = 1;	/* and that one does not run empty */
+		aqm_enqueue(&Q, 100 + i, &p, flow_at(40, 1), 0, 0);
+	}
+	while (Q.flow[41].list || Q.flow[40 + AQM_WAYS - 1].list) {
+		id = aqm_dequeue(&Q, 0);
+		CHECK_QUIET(id != AQM_NONE, "empty too early");
+		if (id == AQM_NONE)
+			return;
+	}
+	CHECK(Q.flow[40].qlen, "the first place ran empty");
+	CHECK(flow_at(40, AQM_WAYS + 1) == 40, "a guest left while its frames may wait");
+	CHECK(flow_at(40, 2) == 41, "a flow with a place is no guest");
+	CHECK(flow_at(39, 77) == 39, "another hash is no guest");
+	while (aqm_dequeue(&Q, 0) != AQM_NONE)
+		;
+	/* the first flow is back before the guest, and has the place for itself */
+	p.sig = 1;
+	aqm_enqueue(&Q, 0, &p, flow_at(40, 1), 0, 0);
+	id = flow_at(40, AQM_WAYS + 1);
+	CHECK(id != 40 && !Q.flow[id].qlen, "still a guest, at %u", id);
+}
+
+/* the places of a flow from every hash on, the last one too, and one signature with all hashes that use a place */
+static void t_flow_tags(void)
+{
+	struct aqm_pkt p = { .len = 100 };
+	u32 h, i;
+
+	for (h = 0; h < AQM_NFLOW; h++) {
+		setup(F_HOSTS, 300, 0);
+		for (i = 0; i < AQM_WAYS; i++) {
+			p.sig = i;
+			aqm_enqueue(&Q, i, &p, flow_at(h, i), 0, 0);
+		}
+		for (i = 0; i < AQM_WAYS; i++)
+			CHECK_QUIET(flow_at(h, i) == (h + i) % AQM_NFLOW, "hash %u, flow %u is at %u", h, i, flow_at(h, i));
+		CHECK(!Q.st.shared, "hash %u: %u shared", h, Q.st.shared);
+	}
+	for (i = 1; i < AQM_WAYS; i++) {
+		setup(F_HOSTS, 300, 0);
+		p.sig = 1;
+		aqm_enqueue(&Q, 0, &p, flow_at(240, 1), 0, 0);
+		p.sig = 2;
+		aqm_enqueue(&Q, 1, &p, flow_at(240 + i, 2), 0, 0);
+		CHECK(flow_at(240, 2) != (240 + i) % AQM_NFLOW, "one place for the hashes 240 and %u", 240 + i);
+	}
+}
+
+/* all places are in use, but no frame waits in any of them: shared, and not counted */
+static void t_flow_idle(void)
+{
+	struct aqm_pkt p = { .len = 1514, .sig = 500 };
+	u32 i;
+
+	/* emptied new flows only stay on a list behind an old one */
+	setup(F_HOSTS, 300, 0);
+	for (i = 0; i < 4; i++)
+		aqm_enqueue(&Q, i, &p, flow_at(200, 500), 0, 0);
+	CHECK(aqm_dequeue(&Q, 0) == 0 && aqm_dequeue(&Q, 0) == 1 && Q.flow[200].list == 2, "no old flow");
+	p.len = 100;
+	for (i = 0; i < AQM_WAYS; i++) {
+		p.sig = i + 1;
+		aqm_enqueue(&Q, 10 + i, &p, flow_at(40, i + 1), 0, 0);
+	}
+	CHECK(Q.st.moved == AQM_WAYS - 1, "%u moved", Q.st.moved);
+	for (i = 0; i < AQM_WAYS; i++)
+		CHECK_QUIET(aqm_dequeue(&Q, 0) == 10 + i, "frame %u", i);
+	for (i = 0; i < AQM_WAYS; i++)
+		CHECK_QUIET(Q.flow[40 + i].list && !Q.flow[40 + i].qlen, "place %u is not in use and empty", 40 + i);
+	CHECK(flow_at(40, 99) == 40 && !Q.st.shared, "%u shared with empty queues", Q.st.shared);
+	p.sig = 99;
+	aqm_enqueue(&Q, 100, &p, 40, 0, 0);
+	CHECK(flow_at(40, 98) == 40 && Q.st.shared == 1, "%u shared, one frame waits", Q.st.shared);
+}
+
+/*
+ * random flows, many of them with few hashes: each flow stays where its frames wait, leaves in order, and has the place
+ * for itself unless all are in use. With fewer signatures than flows some cannot be told apart: these may share, but not
+ * overtake their own frames either
+ */
+static void t_flow(u32 seed, u32 flows, u32 hashes, u32 sigs)
+{
+	static u32 pool[AQM_NPKT], of[AQM_NPKT], num[AQM_NPKT], sent[600], got[600], wait[600], at[600], here[AQM_NFLOW];
+	u32 i, k, id, n = 0, drops = 0, now = 0, bad_order = 0, bad_move = 0, bad_share = 0, bad_reason = 0, bad_host = 0;
+	u32 bad_idle = 0;
+
+	setup(seed & 1 ? F_HOSTS : F_HOSTS | F_OVLD_DROP, 500, seed >> 1 & 1);
+	srand(seed);
+	for (i = 0; i < AQM_NPKT; i++)
+		pool[n++] = i;
+	memset(sent, 0, sizeof(sent));
+	memset(got, 0, sizeof(got));
+	memset(wait, 0, sizeof(wait));
+	memset(here, 0, sizeof(here));
+	for (i = 0; i < 60000; i++) {
+		now += 10 * MHZ;
+		if (i % 5000 < 4000 ? rand() % 100 < 52 : rand() % 100 < 30) {
+			u32 f = rand() % flows, hash = (f * 2654435761u % hashes * 3 + seed * 83) % AQM_NFLOW, busy = 0, guest, fi, was;
+			struct aqm_pkt p = { .len = 60 + rand() % 1400, .sig = f + 1, .tx = f % 3 };
+
+			if (!(rand() % 3)) {
+				p.flags = PF_PACK;
+				p.ack = sent[f];
+			}
+			for (k = 0; k < AQM_WAYS; k++)
+				busy += !!Q.flow[(hash + k) % AQM_NFLOW].list;
+			guest = Q.guests[hash / 32] >> hash % 32 & 1;
+			was = Q.st.shared;
+			fi = flow_at(hash, sigs < flows ? f % sigs : f + 1);
+			if (wait[f] && fi != at[f])
+				bad_move++;
+			if (Q.st.shared != was)
+				bad_reason += busy != AQM_WAYS && !guest;
+			else if (here[fi] != wait[f] && !(Q.guests[fi / 32] >> fi % 32 & 1))
+				bad_share++;
+			id = pool[--n];
+			of[id] = f;
+			num[id] = ++sent[f];
+			at[f] = fi;
+			wait[f]++;
+			here[fi]++;
+			aqm_station(&Q, fi, 8 + p.tx);
+			aqm_enqueue(&Q, id, &p, fi, f % 7, now);
+			/* only the owner's frames were there since it was free: it is at the owner's host */
+			bad_host += !(Q.guests[fi / 32] >> fi % 32 & 1) && Q.flow[fi].host != f % 7;
+			while (drops != ndropped) {
+				id = dropped[drops++ % AQM_NPKT];
+				wait[of[id]]--;
+				here[at[of[id]]]--;
+				pool[n++] = id;
+			}
+		} else {
+			id = aqm_dequeue(&Q, now);
+			if (id != AQM_NONE) {
+				bad_order += num[id] <= got[of[id]];
+				got[of[id]] = num[id];
+				wait[of[id]]--;
+				here[at[of[id]]]--;
+				pool[n++] = id;
+			}
+		}
+		if (!(rand() % 200))
+			aqm_hold(&Q, (rand() % 8) << 8);
+		k = rand() % AQM_NFLOW;
+		bad_idle += (Q.idle[k / 32] >> k % 32 & 1) != !Q.flow[k].list;
+	}
+	CHECK(!bad_idle, "%u places not marked right", bad_idle);
+	if (sigs < flows)
+		bad_share = bad_host = 0;
+	CHECK(!bad_order && !bad_move && !bad_share && !bad_reason && !bad_host,
+	      "%u flows, %u hashes: %u overtaken, %u moved with frames, %u shared, %u without need, %u at another host", flows,
+	      hashes, bad_order, bad_move, bad_share, bad_reason, bad_host);
+	CHECK(flows > AQM_WAYS || !Q.st.shared, "%u flows, %u hashes: %u frames shared", flows, hashes, Q.st.shared);
+	CHECK(flows <= 2 * AQM_WAYS || hashes > 1 || Q.st.shared, "%u flows with one hash and none shared", flows);
 }
 
 /* --- aqm_hold(): the station of a frame is in the lower half of tx here ------------------------------------------ */
@@ -2068,6 +2349,20 @@ int main(void)
 		t_overack();
 		t_overmark();
 		t_overdrop();
+		t_flow_small();
+		t_flow_place();
+		t_flow_guests();
+		t_flow_idle();
+		t_flow_tags();
+		for (i = 0; i < 20; i++) {
+			t_flow(i, 30, 1, 600);
+			t_flow(i, 100, 1, 600);
+			t_flow(i, 150, 9, 600);
+			t_flow(i, 200, 256, 600);
+			t_flow(i, 600, 256, 600);
+			t_flow(i, 150, 256, 2);
+			t_flow(i, 600, 60, 7);
+		}
 		for (i = 0; i < 20; i++)
 			t_hold(i);
 		t_hold_moves();
