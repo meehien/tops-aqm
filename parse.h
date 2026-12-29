@@ -262,6 +262,16 @@ static inline void pad_head(struct frame *f, u32 to)
 }
 
 /* set the ECN field of the frame at base (IP header at l3) to CE; IPv4 header checksum by RFC 1624 */
+/* is the head at base one that set_ce() may mark: IPv4 or IPv6 at l3 as @v6 says, and ECT or CE already */
+static inline u32 ce_fits(u32 base, u32 l3, u32 v6)
+{
+	u32 et = (rb(base, l3 - 2) << 8) | rb(base, l3 - 1);
+
+	if (v6)
+		return et == 0x86dd && (rb(base, l3) >> 4) == 6 && (rb(base, l3 + 1) & 0x30);
+	return et == 0x0800 && (rb(base, l3) >> 4) == 4 && (rb(base, l3 + 1) & 3);
+}
+
 static inline void set_ce(u32 base, u32 l3, u32 v6)
 {
 	if (v6) {

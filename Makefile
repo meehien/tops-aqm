@@ -12,20 +12,23 @@ all: tops-aqm-offload.img tops-aqm-mgmt.img
 start.o: start.S
 	$(CROSS)gcc $(CFLAGS) -c -o $@ $<
 
+map.o: map.S
+	$(CROSS)gcc $(CFLAGS) -c -o $@ $<
+
 off-%.o: %.c aqm.h parse.h sta.h
 	$(CROSS)gcc $(CFLAGS) -c -o $@ $<
 
 mgmt-%.o: %.c aqm.h parse.h sta.h
 	$(CROSS)gcc $(CFLAGS) -DMGMT -c -o $@ $<
 
-offload.elf: start.o off-tops.o off-aqm.o off-sta.o link.ld
-	$(CROSS)ld -nostdlib -T link.ld -o $@ start.o off-tops.o off-aqm.o off-sta.o
+offload.elf: start.o off-tops.o off-aqm.o off-sta.o map.o link.ld
+	$(CROSS)ld -nostdlib -T link.ld -o $@ start.o off-tops.o off-aqm.o off-sta.o map.o
 
 mgmt.elf: start.o mgmt-tops.o link.ld
 	$(CROSS)ld -nostdlib -T link.ld -o $@ start.o mgmt-tops.o
 
 %.bin: %.elf
-	$(CROSS)objcopy -O binary -j .text $< $@
+	$(CROSS)objcopy -O binary -j .text -j .vec $< $@
 
 dram0.bin:
 	head -c 64 /dev/zero > $@
