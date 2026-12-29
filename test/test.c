@@ -1985,11 +1985,27 @@ static void t_ring(void)
 	CHECK(!ring_at(0, 0, RING_N - 1), "reset while the ring was full: held for good");
 	ring_at(0, 0, 900);
 	CHECK(!ring_at(0, 0, RING_N - 1), "a look between the two indices: held for good");
+	CHECK(ring_at(0, 0, 500) & b, "a stopped port takes nothing, and its ring fills up");
+	ring_at(0, 0, 0);
 	page[STA_TOKENS] = tokens;
 	page[STA_STARTS]++;
 	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
 	CHECK(!ring_at(0, 0, RING_N - 1), "started again, no buffers yet: held");
+	/* the same without a look at the page while the port was down */
+	ring_at(0, 0, 900);
+	page[STA_STARTS]++;
+	sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	CHECK(!ring_at(0, 0, RING_N - 1), "started again unseen: held for good");
 	CHECK(!ring_at(0, RING_N - 1, 0), "empty after the reset: held");
+
+	/* no frame for 2 s: the slot is free again, but frames may still wait in the queue for the port to take them */
+	sta_rings(&SL, 1, 0);
+	c = sta_get(&SL, 2, 0);
+	ring_at(0, 0, 100);
+	for (i = 0; i < 6000; i++)
+		sta_look(&SL, page, sim_now += SIM_LOOK * MHZ);
+	CHECK(!SL.s[c].used && ring_at(0, 0, 100) >> c & 1, "a station without a slot goes on at a full port");
+	CHECK(!(ring_at(0, 0, 0) >> c & 1), "and for good");
 
 	/* the time that it was full, with the look that finds it free */
 	sta_rings(&SL, 1, 0);

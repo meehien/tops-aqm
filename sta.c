@@ -324,6 +324,8 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
 			l->port[p].looks = 0;
 			l->port[p].over = ~0u;
 			news[p] = 0;
+			if (w[STA_STARTS] != l->port[p].starts)
+				l->ring[p].used = 0;	/* equal indices: empty, see sta_ring() */
 		}
 		l->port[p].up = up;
 		l->port[p].starts = w[STA_STARTS];

@@ -1109,6 +1109,8 @@ static void ring_look(struct looks *r, u32 now)
 	if (set != r->set) {
 		r->set = set;
 		sta_rings(STAQ, set, set & DIR_COUNT);
+		if (set)		/* else the counters stay for the host */
+			r->skipped = r->dropped = 0;
 	}
 	r->room = QN - 1;
 	r->sent = 0;
