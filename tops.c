@@ -1036,6 +1036,12 @@ static void sched_target(struct aqm_cfg *ac, u32 rate)
 	ac->l4s_step = l4s * MHZ;
 }
 
+/* frames of the pool that direction d must leave to the other one */
+static u32 sched_others(u32 d)
+{
+	return aqm_promise(CFG->cap, d ? CFG->rate_up : CFG->rate_down, d ? CFG->rate_down : CFG->rate_up);
+}
+
 /* the station of a frame in the chip's numbers (MTK_FOE_WINFO_WCID_V3 in RX word 6), 0: none with a limit */
 static u32 frame_sta(u32 id, u32 port)
 {
@@ -1153,6 +1159,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	u32 hperr = 0, nxt[2], upto[2], h[2], order, got, waits = 0, t_wait = 0;
 	u32 rate = d ? CFG->rate_down : CFG->rate_up, oh = CFG->overhead, epoch = rd(C_EPOCH);
 	u32 done = d && POOL->dram && page_ok(CFG->done) ? CFG->done : 0, t_sta = 0, last_sta = 0;
+	u32 others = sched_others(d);
 	struct looks look = { .room = QN - 1 };
 	struct pacer pc;
 	u8 qids[16];
@@ -1189,8 +1196,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		loops++;
 		wdt_kick(core, wl);
 		aqm_tick(q, now);
-		/* one pool for both directions: this one may use what the other does not hold (at least 64) */
-		ac->cap = CFG->cap > ob + 64 ? CFG->cap - ob : 64;
+		ac->cap = aqm_room(CFG->cap, ob, others);
 		if (done && now - t_sta > STA_EVERY) {
 			struct stas *l = STAQ;
 
@@ -1351,6 +1357,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 				pacer_rate(&pc, rate);
 				sched_target(ac, rate);
 			}
+			others = sched_others(d);
 			for (k = 0; k < 12; k++)
 				wr(st + 4 * k, s[k]);
 			wr(st + 4 * S_SC_PACEWAIT, pacewait);

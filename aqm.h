@@ -134,6 +134,28 @@ struct aqm {
 /* the record of packet id */
 #define QP(q, id)	((struct aqm_pkt *)((q)->pbase + ((u32)(id) << (q)->pshift)))
 
+/*
+ * Both schedulers queue from one pool of pool frames. Half of it is promised to the directions in the ratio of their
+ * rates, the other half goes to whoever needs it. If one of them has no rate or less than 4096 kbit/s, the parts are
+ * equal. aqm_promise(): frames promised to the direction with rate a (kbit/s) when the other one has rate b
+ */
+static inline u32 aqm_promise(u32 pool, u32 a, u32 b)
+{
+	a >>= 12;	/* no overflow below, with a pool of up to 4096 frames */
+	b >>= 12;
+	if (!a || !b)
+		a = b = 1;
+	return pool / 2 * a / (a + b);
+}
+
+/* the cap of one direction, when the other holds queued frames and has been promised others (at least 64) */
+static inline u32 aqm_room(u32 pool, u32 queued, u32 others)
+{
+	if (queued < others)
+		queued = others;
+	return pool > queued + 64 ? pool - queued : 64;
+}
+
 void aqm_cfg_law(struct aqm_cfg *c);
 void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(void *, u32, u32), void *ctx);
 void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n);

@@ -1893,6 +1893,47 @@ static void t_sta_moves(void)
 	CHECK(i == 5, "%u of 5 frames", i);
 }
 
+/* the pool of both directions: what each is promised, and how much each may take */
+static void t_promise(void)
+{
+	static const u32 rates[] = { 0, 1, 4095, 4096, 50000, 850000, 2200000, 10000000, 0xffffffffu };
+	u32 pool, i, k, n, bad = 0;
+
+	CHECK(aqm_promise(3072, 850000, 50000) == 1451 && aqm_promise(3072, 50000, 850000) == 84, "%u and %u",
+	      aqm_promise(3072, 850000, 50000), aqm_promise(3072, 50000, 850000));
+	CHECK(aqm_promise(3072, 0, 0) == 768 && aqm_promise(3072, 0, 50000) == 768 && aqm_promise(3072, 50000, 0) == 768,
+	      "a direction without a rate");
+	for (pool = 64; pool <= 3200; pool++)
+		for (i = 0; i < 9; i++)
+			for (k = 0; k < 9; k++) {
+				u32 a = aqm_promise(pool, rates[i], rates[k]), b = aqm_promise(pool, rates[k], rates[i]);
+
+				bad += a + b > pool / 2 || a + b + 1 < pool / 2 - (pool & 1);
+				bad += rates[i] > rates[k] && rates[k] >= 4096 && a < b;
+			}
+	CHECK(!bad, "%u of the promises", bad);
+
+	/* two directions that take and give at random: together never above the pool, and the promise is always there */
+	for (n = 0; n < 200; n++) {
+		u32 ra = rnd() % 10000000, rb = rnd() % 10000000, q[2] = { 0, 0 }, pr[2];
+
+		pool = 400 + rnd() % 2801;
+		pr[0] = aqm_promise(pool, ra, rb);
+		pr[1] = aqm_promise(pool, rb, ra);
+		for (i = 0; i < 20000; i++) {
+			u32 r = rnd(), d = r & 1, room = aqm_room(pool, q[d ^ 1], pr[d ^ 1]);
+
+			bad += room < pr[d] || room < 64;
+			if (r >> 1 & 1)
+				q[d] = r >> 2 & 1 ? room : q[d] < room ? q[d] + 1 : q[d];
+			else
+				q[d] -= q[d] ? (r >> 3) % q[d] >> 4 : 0;
+			bad += q[0] + q[1] > pool + 64;
+		}
+	}
+	CHECK(!bad, "%u times too much or too little room", bad);
+}
+
 /* a look at port @p, whose ring has @used frames: the stations that are held then */
 static u32 ring_at(u32 p, u32 crx, u32 used)
 {
@@ -2042,6 +2083,7 @@ int main(void)
 	t_sta_target();
 	t_sta_share();
 	t_sta_starved();
+	t_promise();
 	t_ring();
 	t_sta_share_much();
 	t_sta_turns();

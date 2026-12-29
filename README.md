@@ -84,6 +84,11 @@ back over the frame before TX. The per-frame records of the schedulers stay in t
 taken only if they are page aligned and below 4 GiB. Every core checks them again at start, so that no TDMA or HPDMA
 address can point outside the chunks.
 
+Half of the cap is promised to the two directions in the ratio of their rates, and the other half goes to whoever needs
+it. At 850/50 Mbit/s and with 3072 frames the download can always queue 1451 frames and the upload 84. Without this
+an upload that does not slow down (UDP above the configured rate) filled the whole pool and left 64 frames to the
+download, 0.9 ms at 850 Mbit/s. On an R4 Pro that brought 8 TCP downloads from about 800 down to 443 Mbit/s.
+
 Frames larger than 1536 bytes are dropped and counted.
 
 ### Per frame
