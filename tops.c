@@ -110,6 +110,7 @@ struct pool {
 	u32 own0;	/* RX core 1 owns ids own0..nbuf-1 at start, core 0 the ids below own0 */
 	u32 hp;		/* this core's HPDMA channel (cluster instance, channel = core) */
 	u32 hp_err;	/* HPDMA jobs that did not finish in time */
+	u32 hp_late;	/* a job may still run that nobody waits for any more, see hp_start() */
 	u32 inplace;	/* command 0x1f and chunks that allow it: the RX cores are to read the heads in place, without a copy */
 	u32 map;	/* RX cores: 1: the memory map is on and they do; 2: it could not be turned on, heads are copied */
 	u32 memctl, cadis, vec;		/* MEMCTL, CACHEADRDIS and VECBASE as they were before */
@@ -477,11 +478,20 @@ static void to_host(u32 core, u32 msg1, u32 msg2)
 #define HP_WAIT		(100u * MHZ)	/* 100 us; a 96-byte job takes about 0.3 us */
 
 #ifndef MGMT
-/* start a copy of len bytes (a multiple of 16, 16-byte aligned); hp_wait() has to follow before the next one */
+/*
+ * Start a copy of len bytes (a multiple of 16, 16-byte aligned); hp_wait() has to follow before the next one. Not while
+ * a job that hp_wait() gave up on may still run: if the channel does not take a start then, the end of the old job
+ * passes for the end of this one, and the head that the core works with is a wrong one.
+ */
 static void hp_start(u32 src, u32 dst, u32 len)
 {
 	u32 ch = POOL->hp;
 
+	if (POOL->hp_late) {
+		if (rd(ch + HP_START) & (HP_GO | HP_BUSY))
+			return;		/* hp_wait() says so */
+		POOL->hp_late = 0;
+	}
 	memw();			/* the core's own writes to src land first */
 	wr(ch + HP_SRC, src);
 	wr(ch + HP_DST, dst);
@@ -490,14 +500,19 @@ static void hp_start(u32 src, u32 dst, u32 len)
 	memw();
 }
 
-/* wait for the copy; 0 done, 1 not done in time (counted) */
+/* wait for the copy; 0 done, 1 not done in time or not started (counted) */
 static u32 hp_wait(void)
 {
 	u32 ch = POOL->hp, t0 = ccount();
 
+	if (POOL->hp_late) {
+		POOL->hp_err++;
+		return 1;
+	}
 	while (rd(ch + HP_START) & (HP_GO | HP_BUSY))
 		if (ccount() - t0 > HP_WAIT) {
 			POOL->hp_err++;
+			POOL->hp_late = 1;
 			return 1;
 		}
 	wr(ch + HP_CLRIRQ, 1);
@@ -509,19 +524,6 @@ static u32 hp_copy(u32 src, u32 dst, u32 len)
 {
 	hp_start(src, dst, len);
 	return hp_wait();
-}
-
-/*
- * A copy of a head that is then changed and written back over the frame (heads read in place). Not while a job that
- * hp_wait() gave up on may still run: if the channel does not take a start then, the end of the old job passes for
- * the end of this one, and the head that the core works with is a wrong one. 1: not copied. The
- * channel is asked each time: pool.hp_err starts at 0 again with every start, a job may be older than that.
- */
-static u32 hp_fetch(u32 src, u32 dst, u32 len)
-{
-	if (rd(POOL->hp + HP_START) & (HP_GO | HP_BUSY))
-		return 1;
-	return hp_copy(src, dst, len);
 }
 #endif
 
@@ -583,6 +585,7 @@ static void pool_load(u32 core)
 	p->own0 = p->nbuf / 2;
 	p->hp = HP_CLUST + 0x100u * (core & 3);
 	p->hp_err = 0;
+	p->hp_late = 1;		/* nobody knows what an earlier start left there: the first job looks */
 	p->map = 0;
 	p->inplace = 0;
 	if (p->dram && core < 4) {
@@ -745,7 +748,7 @@ static __attribute__((noinline)) void head_check(u32 core, u32 id, struct frame 
 {
 	u32 k, bad = 0, c = DCHK + core * 128u;
 
-	if (f->base != PKT(id) || hp_fetch(PKT(id), c, HDRLEN))
+	if (f->base != PKT(id) || hp_copy(PKT(id), c, HDRLEN))
 		return;		/* padded: classified from a copy already */
 	for (k = 0; k < PW && 4 * k < f->len; k++) {
 		u32 w = rd(c + 4 * k), diff = rdw(f->base + 4 * k) ^ w;
@@ -773,7 +776,7 @@ static u32 frame_pad(u32 id, struct frame *f, u32 to)
 {
 	if (POOL->map == 1) {
 		/* read in place: the padding is written into a copy, as without the map, and the copy goes back */
-		if (hp_fetch(PKT(id), HDR(id), HDRLEN))
+		if (hp_copy(PKT(id), HDR(id), HDRLEN))
 			return 1;
 		f->base = HDR(id);
 		f->have = 0;
@@ -1531,7 +1534,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 				 */
 				u32 l3 = 14 + 4 * (q->cur.flags >> 6), v6 = q->cur.flags & PF_V6;
 
-				if (POOL->inplace && (hp_fetch(PKT(id), HDR(id), WBLEN) || !ce_fits(HDR(id), l3, v6))) {
+				if (POOL->inplace && (hp_copy(PKT(id), HDR(id), WBLEN) || !ce_fits(HDR(id), l3, v6))) {
 					hperr++;
 				} else {
 					set_ce(HDR(id), l3, v6);
