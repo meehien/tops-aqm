@@ -157,7 +157,7 @@ mtk-npu sends these to the management core. The reply is 0x300 + cmd.
 | 0x11 / 0x12 | upload / download rate in kbps, at most 10000000 (0 = no pacing), also while running. The scheduler takes it over when it next writes its counters, word 15 of them is the rate in use |
 | 0x13 / 0x14 | CoDel target / interval in us (default 5000 / 100000, the target is lowered as above) |
 | 0x15 | L4S step in us (default 1000) |
-| 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness, 32 drop instead of mark on upload (default 31) |
+| 0x16 | features: 1 ECN, 2 L4S, 4 ACK filter up, 8 ACK filter down, 16 per-host fairness, 32 drop instead of mark on upload (default 31), test: 128 a flow always takes the queue at its hash, 256 no part of the cap is promised to a direction |
 | 0x17 | QID for a final port: port << 8 \| QID (0xff = the entry's own) |
 | 0x18 | cap: frames both directions may queue |
 | 0x1a / 0x1b | info ports (default 0x2302) / bits of RX word 4 handed back to them |

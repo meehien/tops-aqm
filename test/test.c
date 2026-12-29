@@ -1176,6 +1176,24 @@ static void t_flow_tags(void)
 	}
 }
 
+/* F_SHARE_QUEUE: whatever waits, a flow has the queue at its hash, and none of its frames changes the CoDel state */
+static void t_share_queue(void)
+{
+	struct aqm_pkt p = { .len = 100 };
+	u32 h, i;
+
+	setup(F_HOSTS | F_SHARE_QUEUE, 300, 0);
+	Q.flow[7].count = 5;
+	for (i = 0; i < 2; i++)
+		for (h = 0; h < AQM_NFLOW; h++) {
+			p.sig = h * 77 + i;
+			CHECK_QUIET(flow_at(h, p.sig) == h, "hash %u: at %u", h, flow_at(h, p.sig));
+			aqm_enqueue(&Q, 2 * h + i, &p, h, 0, 0);
+		}
+	CHECK(Q.flow[7].count == 5 && !Q.st.moved && !Q.st.shared, "count %u, %u moved, %u shared", Q.flow[7].count,
+	      Q.st.moved, Q.st.shared);
+}
+
 /* all places are in use, but no frame waits in any of them: shared, and not counted */
 static void t_flow_idle(void)
 {
@@ -2194,6 +2212,9 @@ static void t_promise(void)
 			}
 	CHECK(!bad, "%u of the promises", bad);
 
+	CHECK(aqm_room(3072, 3000, 0) == 72 && aqm_room(3072, 3050, 0) == 64 && aqm_room(3072, 10, 0) == 3062,
+	      "nothing promised: what the other does not hold, at least 64");
+
 	/* two directions that take and give at random: together never above the pool, and the promise is always there */
 	for (n = 0; n < 200; n++) {
 		u32 ra = rnd() % 10000000, rb = rnd() % 10000000, q[2] = { 0, 0 }, pr[2];
@@ -2354,6 +2375,7 @@ int main(void)
 		t_flow_guests();
 		t_flow_idle();
 		t_flow_tags();
+		t_share_queue();
 		for (i = 0; i < 20; i++) {
 			t_flow(i, 30, 1, 600);
 			t_flow(i, 100, 1, 600);

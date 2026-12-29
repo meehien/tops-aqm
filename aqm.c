@@ -277,6 +277,8 @@ u32 aqm_place(struct aqm *q, u32 hash, u32 tag)
 {
 	u32 w = hash / 32, b = hash % 32, k, idle;
 
+	if (q->cfg->feat & F_SHARE_QUEUE)	/* no tag is ever written then */
+		return hash;
 	for (k = hash + 1; k < hash + AQM_WAYS; k++)
 		if (q->tag[k] == tag)
 			return k % AQM_NFLOW;

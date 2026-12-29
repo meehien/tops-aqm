@@ -34,6 +34,8 @@ typedef unsigned char u8;
 #define F_HOSTS		16u	/* two-level DRR: hosts, then flows (else hosts are ignored) */
 #define F_DROP_UP	32u	/* upload drops where it would mark (the ISP clears ECN); tops.c turns it into the bits below */
 #define F_OVLD_DROP	64u	/* the overload signal drops the flow's head instead of marking it (with F_ECN off) */
+#define F_SHARE_QUEUE	128u	/* a flow stays in the queue at its hash, even if another one is there */
+#define F_SHARE_POOL	256u	/* no part of the pool is promised to a direction: tops.c */
 
 /* drop reasons (aqm.drop callback) */
 #define DR_CODEL	0

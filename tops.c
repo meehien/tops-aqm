@@ -1038,9 +1038,11 @@ static void sched_target(struct aqm_cfg *ac, u32 rate)
 	ac->l4s_step = l4s * MHZ;
 }
 
-/* frames of the pool that direction d must leave to the other one */
+/* frames of the pool that direction d must leave to the other one; 0: only the 64 of aqm_room() */
 static u32 sched_others(u32 d)
 {
+	if (CFG->feat & F_SHARE_POOL)
+		return 0;
 	return aqm_promise(CFG->cap, d ? CFG->rate_up : CFG->rate_down, d ? CFG->rate_down : CFG->rate_up);
 }
 
