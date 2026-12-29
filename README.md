@@ -80,9 +80,11 @@ If mtk-npu hands over two DRAM chunks (command 0x1c, `aqm_dram=1`), the pool gro
 cap then defaults to 3072 frames, which is 23 ms at 2.1 Gbps, and can go up to 3200. The cores cannot load from
 DRAM, which is why the RX core copies the first 96 bytes of each frame into the packet SRAM with one HPDMA job for the
 parser to read. When a scheduler marks a frame it rewrites the copy, so a 64 byte HPDMA job has to write it
-back over the frame before TX. The per-frame records of the schedulers stay in the packet SRAM. Chunk addresses are
-taken only if they are page aligned and below 4 GiB. Every core checks them again at start, so that no TDMA or HPDMA
-address can point outside the chunks.
+back over the frame before TX. What a scheduler's lists need of a waiting frame (the next one, length, flags) is one
+word per buffer in its own DTCM. The enqueue time and the port are a second word, for which its DTCM has no room, so
+that one is in the packet SRAM, together with two more that only the ACK filter uses. Chunk addresses are taken only if
+they are page aligned and below 4 GiB. Every core checks them again at start, so that no TDMA or HPDMA address can point
+outside the chunks.
 
 Half of the cap is promised to the two directions in the ratio of their rates, and the other half goes to whoever needs
 it. At 850/50 Mbit/s and with 3072 frames the download can always queue 1451 frames and the upload 84. Without this

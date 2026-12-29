@@ -29,7 +29,7 @@ static void on_drop(void *ctx, u32 id, u32 r) { (void)ctx; dropped[ndropped++ % 
 
 #define MHZ 800u
 static int slots;
-static unsigned char slot[AQM_NPKT << 7];
+static unsigned char slot[AQM_NLINK << 7];
 static void setup(u32 feat, u32 cap, u32 ackf)
 {
 	memset(&C, 0, sizeof(C));
@@ -43,10 +43,14 @@ static void setup(u32 feat, u32 cap, u32 ackf)
 	aqm_cfg_law(&C);
 	aqm_init(&Q, &C, ackf, on_drop, 0);
 	if (slots)	/* the records in 128-byte slots, as in the packet SRAM with DRAM buffers (D3) */
-		aqm_pool(&Q, slot, 7, AQM_NPKT);
+		aqm_pool(&Q, slot, 7, AQM_NLINK);
 	ndropped = 0;
 	dropreason[0] = dropreason[1] = dropreason[2] = dropreason[3] = 0;
 }
+
+/* length and flags of a waiting frame */
+static u32 qlen(u32 id) { return Q.link[id] >> 12 & 0xfff; }
+static u32 qflags(u32 id) { return Q.link[id] >> 24; }
 
 static void put(u32 id, u32 flow, u32 host, u32 len, u32 flags, u32 now)
 {
@@ -405,6 +409,7 @@ static void t_overflow(void)
 static void t_overfat(void)
 {
 	u32 rnd = 1, i, k, id, bytes[AQM_NFLOW] = { 0 }, drops = 0, bad = 0, freel[AQM_NPKT], nf = 0;
+	static u32 of[AQM_NPKT];
 
 	setup(31, 300, 0);
 	for (i = 0; i < AQM_NPKT; i++)
@@ -419,31 +424,86 @@ static void t_overfat(void)
 		if ((rnd >> 8) % 8) {
 			id = freel[--nf];
 			ndropped = 0;
+			of[id] = fl;
 			put(id, fl, fl % 5, len, 0, i);
 			bytes[fl] += len;
 			for (k = 0; k < AQM_NFLOW; k++)
 				if (bytes[k] > most)
 					most = bytes[k];
 			for (k = 0; k < ndropped; k++) {
-				u32 d = QP(&Q, dropped[k])->sig;
+				u32 d = of[dropped[k]];
 
 				if (bytes[d] < most - most / 4)
 					bad++;
-				bytes[d] -= QP(&Q, dropped[k])->len;
+				bytes[d] -= qlen(dropped[k]);
 				freel[nf++] = dropped[k];
 				drops++;
 			}
 		} else {
 			id = aqm_dequeue(&Q, i);
 			if (id != AQM_NONE) {
-				bad += Q.cur.w3 != QP(&Q, id)->w3 || Q.cur.len != QP(&Q, id)->len;
-				bytes[Q.cur.sig] -= Q.cur.len;
+				bytes[of[id]] -= Q.cur.len;
 				freel[nf++] = id;
 			}
 		}
 	}
 	CHECK(drops > 100000 && !bad, "%u drops, %u from a flow that is not among the longest", drops, bad);
 	CHECK(Q.st.backlog <= 300, "backlog %u", Q.st.backlog);
+}
+
+/* any id, length, flags and port, ACK filter on: what comes out is what went in, in the order of its flow */
+static void t_records(void)
+{
+	static struct { u32 len, ack, now, seq; u8 flags, tx, fl; } in[AQM_NLINK];
+	static u32 freel[AQM_NLINK];
+	u32 rnd = 7, i, k, id, n = slots ? AQM_NLINK : AQM_NPKT, nf = 0, seq = 0, out = 0, bad = 0, gone[8], lost = 0;
+	u32 now = 0xfff00000u, top = 0;
+
+	setup(F_ECN | F_HOSTS, n - 8, 1);
+	C.target = ~0u;			/* no CoDel, no marks: only the ACK filter and the overflow drop */
+	C.feat &= ~F_ECN;
+	for (i = 0; i < n; i++)
+		freel[nf++] = i;
+	memset(gone, 0, sizeof(gone));
+	for (i = 0; i < 400000; i++) {
+		rnd = rnd * 1103515245u + 12345u;
+		now += rnd >> 20;
+		if (nf && (rnd >> 8) % 16 < (i / 20000 % 2 ? 6 : 11)) {
+			u32 r = rnd >> 12, at = r % nf;
+			struct aqm_pkt p = { .len = 54 + r % 1995, .ack = i, .tx = r >> 3, .flags = r >> 5 };
+
+			id = freel[at];
+			freel[at] = freel[--nf];
+			p.flags &= ~PF_MARK;
+			in[id].fl = r >> 7 & 7;
+			p.sig = 0x100 * in[id].fl;
+			in[id].len = p.len;
+			in[id].tx = p.tx;
+			in[id].flags = p.flags & ~PF_L4S;
+			in[id].now = now;
+			in[id].seq = ++seq;
+			ndropped = 0;
+			aqm_enqueue(&Q, id, &p, in[id].fl, in[id].fl % 3, now);
+			for (k = 0; k < ndropped; k++)
+				freel[nf++] = dropped[k];
+			lost += ndropped;
+			if (id > top)
+				top = id;
+		} else {
+			id = aqm_dequeue(&Q, now);
+			if (id == AQM_NONE)
+				continue;
+			out++;
+			bad += Q.cur.len != in[id].len || Q.cur.tx != in[id].tx;
+			bad += (Q.cur.flags & ~PF_L4S) != in[id].flags;
+			bad += in[id].now - Q.cur.ts > 255 || in[id].seq <= gone[in[id].fl];
+			gone[in[id].fl] = in[id].seq;
+			freel[nf++] = id;
+		}
+	}
+	CHECK(!bad && out > 100000 && lost > 1000 && top == n - 1, "%u of %u wrong, %u dropped, ids to %u", bad, out,
+	      lost, top);
+	CHECK(nf + Q.st.backlog == n, "%u free and %u waiting of %u", nf, Q.st.backlog, n);
 }
 
 /* a longer ACK that replaces one makes its flow longer too: the overflow has to see it */
@@ -456,7 +516,7 @@ static void t_overack(void)
 	for (i = 0; i < 3; i++)
 		put(10 + i, 2, 1, 1300, 0, 0);
 	putack(13, 2, 0x1, 1, 1);
-	QP(&Q, 13)->len = 54;
+	Q.link[13] = (Q.link[13] & ~(0xfffu << 12)) | 54 << 12;
 	Q.flow[2].bytes = 3 * 1300 + 54;
 	for (i = 0; i < 4; i++)
 		put(i, 1, 1, 1000, 0, 0);
@@ -478,10 +538,10 @@ static void t_overmark(void)
 	for (i = 0; i < 30; i++)
 		put(i, 1, 1, 1514, 2, 0);
 	CHECK(Q.nflows == 2 && Q.st.backlog == 36, "flows %u backlog %u", Q.nflows, Q.st.backlog);
-	CHECK(Q.st.mark_over == 1 && (QP(&Q, 0)->flags & PF_MARK) && Q.st.drop_over == 0, "big flow: marks %u head %u drops %u",
-	      Q.st.mark_over, QP(&Q, 0)->flags & PF_MARK, Q.st.drop_over);
+	CHECK(Q.st.mark_over == 1 && (qflags(0) & PF_MARK) && Q.st.drop_over == 0, "big flow: marks %u head %u drops %u",
+	      Q.st.mark_over, qflags(0) & PF_MARK, Q.st.drop_over);
 	put(106, 2, 1, 1514, 2, 0);
-	CHECK(Q.st.mark_over == 1 && !(QP(&Q, 100)->flags & PF_MARK), "thin flow marked: %u", Q.st.mark_over);
+	CHECK(Q.st.mark_over == 1 && !(qflags(100) & PF_MARK), "thin flow marked: %u", Q.st.mark_over);
 	for (i = 0; i < 37; i++) {
 		out = aqm_dequeue(&Q, 1);
 		if (out != AQM_NONE && (Q.cur.flags & PF_MARK))
@@ -2367,6 +2427,7 @@ int main(void)
 		t_ackf();
 		t_overflow();
 		t_overfat();
+		t_records();
 		t_overack();
 		t_overmark();
 		t_overdrop();

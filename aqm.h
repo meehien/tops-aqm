@@ -13,6 +13,7 @@ typedef unsigned short u16;
 typedef unsigned char u8;
 
 #define AQM_NPKT	704	/* packet ids 0..703 (682 buffers used) */
+#define AQM_NLINK	4096	/* and with the frames in DRAM: aqm_pool() */
 #define AQM_NFLOW	256
 #define AQM_WAYS	32	/* places where a flow may lie, from its hash on: aqm_place() */
 #define AQM_NHOST	64
@@ -43,19 +44,16 @@ typedef unsigned char u8;
 #define DR_ACK		2
 #define DR_OVLD		3	/* overload signal as a drop (F_OVLD_DROP), counted in mark_over */
 
-/*
- * The record of a queued frame. With DRAM buffers the records lie in the packet SRAM, where a read costs a core about
- * 33 cycles whatever its size, so the engine moves whole words and each of them once per frame.
- */
+/* a frame on its way in and out of the queue */
 struct aqm_pkt {
 	union {
 		struct {
-			u16 next;
-			u16 len;
+			u16 id;
+			u16 len;	/* below 4096 */
 		};
 		u32 w0;
 	};
-	u32 ts;		/* enqueue time */
+	u32 ts;		/* enqueue time, in steps of 256 cycles */
 	u32 ack;	/* TCP ack number of a pure ACK; not valid without PF_PACK */
 	union {
 		struct {
@@ -66,6 +64,20 @@ struct aqm_pkt {
 		u32 w3;
 	};
 };
+
+/*
+ * While it waits, what the lists need is in link[], one word per id in the core's own memory: the next id 11:0, the
+ * length 23:12, the flags 31:24. The rest is here. With DRAM buffers these records lie in the packet SRAM, where an
+ * access costs a core about 33 cycles whatever its size: one word is written and read once per frame, and the other two
+ * are for the ACK filter only.
+ */
+struct aqm_rec {
+	u32 when;	/* enqueue time 31:8, tx 7:0 */
+	u32 ack;
+	u32 sig;
+	u32 pad;
+};
+#define LINK_NEXT	0xfffu
 
 struct aqm_flow {
 	u16 head, tail, tail_prev, nextf;
@@ -113,14 +125,15 @@ struct aqm_stats {
 	u32 shared;		/* and frames that had to go behind others there, because no place was free */
 };
 
-typedef char aqm_pkt_is_16_bytes[sizeof(struct aqm_pkt) == 16 ? 1 : -1];
+typedef char aqm_rec_is_16_bytes[sizeof(struct aqm_rec) == 16 ? 1 : -1];
+typedef char aqm_recs_fit[AQM_NPKT * 20 <= AQM_NLINK * 4 && AQM_NLINK == LINK_NEXT + 1 ? 1 : -1];
 /* the masks in aqm_flow() and aqm_place() */
 typedef char aqm_ways_fit[AQM_WAYS <= 32 && !(AQM_WAYS & (AQM_WAYS - 1)) && !(AQM_NFLOW % 32) ? 1 : -1];
 struct aqm {
-	struct aqm_pkt pkt[AQM_NPKT];	/* the records, unless aqm_pool() put them elsewhere */
+	u32 link[AQM_NLINK];		/* by packet id; the records behind the first AQM_NPKT, or see aqm_pool() */
 	unsigned char *pbase;		/* record of packet id at pbase + (id << pshift) */
 	u32 pshift, npkt;
-	struct aqm_pkt cur;		/* copy of the record of the frame aqm_dequeue() returned last */
+	struct aqm_pkt cur;		/* the frame aqm_dequeue() returned last */
 	struct aqm_flow flow[AQM_NFLOW];
 	/* of the flow that has this place, or had it last: aqm_flow(). The first ones again at the end, for aqm_place() */
 	u16 tag[AQM_NFLOW + AQM_WAYS - 1];
@@ -143,7 +156,7 @@ struct aqm {
 };
 
 /* the record of packet id */
-#define QP(q, id)	((struct aqm_pkt *)((q)->pbase + ((u32)(id) << (q)->pshift)))
+#define QP(q, id)	((struct aqm_rec *)((q)->pbase + ((u32)(id) << (q)->pshift)))
 
 /*
  * Both schedulers queue from one pool of pool frames. Half of it is promised to the directions in the ratio of their
@@ -191,8 +204,8 @@ void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 flow, u32 host, u
 /* moves the CoDel clock on; every aqm_dequeue() does, and the caller at least every 5 s while the queue is empty */
 void aqm_tick(struct aqm *q, u32 now);
 /*
- * next frame to send, or AQM_NONE; its record is in q->cur until the next call of one of these functions, PF_MARK set
- * in the flags when it must leave with CE
+ * next frame to send, or AQM_NONE; its len, flags, ts and tx are in q->cur until the next call of one of these
+ * functions, PF_MARK set in the flags when it must leave with CE
  */
 u32 aqm_dequeue(struct aqm *q, u32 now);
 /* the station (1-31) behind which flow @fi ends, for the frame that aqm_enqueue() gets next; 0: none, never held */

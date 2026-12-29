@@ -48,11 +48,9 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 {
 	u32 i;
 
-	q->pbase = (unsigned char *)q->pkt;
+	q->pbase = (unsigned char *)&q->link[AQM_NPKT];
 	q->pshift = 4;
 	q->npkt = AQM_NPKT;
-	for (i = 0; i < AQM_NPKT; i++)
-		QP(q, i)->next = NONE;
 	for (i = 0; i < AQM_NFLOW; i++) {
 		struct aqm_flow *f = &q->flow[i];
 
@@ -106,9 +104,9 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 }
 
 /*
- * the records of packets 0..n-1 at base + (id << shift) instead of q->pkt (D3: in the packet SRAM, shared by both
- * schedulers). Nothing is cleared: aqm_enqueue() writes every field it reads later, and a clear here could wipe
- * records the other scheduler already uses.
+ * the records of packets 0..n-1 (n up to AQM_NLINK) at base + (id << shift) instead of behind link[] (D3: in the packet
+ * SRAM, shared by both schedulers). Nothing is cleared: aqm_enqueue() writes every field it reads later, and a clear
+ * here could wipe records the other scheduler already uses.
  */
 void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n)
 {
@@ -119,17 +117,26 @@ void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n)
 
 /* --- per-flow packet list ------------------------------------------------------------------------------------- */
 
-/* take the head frame off; its length is in q->cur then, load() fetches the rest */
+/* @next follows @id in the queue of a flow */
+static inline void link_to(struct aqm *q, u32 id, u32 next)
+{
+	q->link[id] = (q->link[id] & ~LINK_NEXT) | next;
+}
+
+/* take the head frame off; its length and flags are in q->cur then, load() fetches the rest */
 static u32 pop(struct aqm *q, struct aqm_flow *f)
 {
-	u32 id = f->head;
+	u32 id = f->head, l;
 
 	if (id == NONE)
 		return NONE;
-	q->cur.w0 = QP(q, id)->w0;
-	f->head = q->cur.next;
-	if (f->head == NONE)
-		f->tail = NONE;
+	l = q->link[id];
+	q->cur.len = l >> 12 & 0xfff;
+	q->cur.flags = l >> 24;
+	if (id == f->tail)
+		f->head = f->tail = NONE;
+	else
+		f->head = l & LINK_NEXT;
 	if (f->tail_prev == id)
 		f->tail_prev = NONE;	/* the queue is down to one frame: head == tail */
 	f->qlen--;
@@ -146,8 +153,10 @@ static u32 pop(struct aqm *q, struct aqm_flow *f)
 
 static inline void load(struct aqm *q, u32 id)
 {
-	q->cur.ts = QP(q, id)->ts;
-	q->cur.w3 = QP(q, id)->w3;
+	u32 when = QP(q, id)->when;
+
+	q->cur.ts = when & ~0xffu;
+	q->cur.tx = when;
 }
 
 static void drop(struct aqm *q, u32 id, u32 reason)
@@ -375,8 +384,7 @@ static void overflow(struct aqm *q)
  */
 static void overload_signal(struct aqm *q, struct aqm_flow *f)
 {
-	struct aqm_pkt *h;
-	u32 e, id;
+	u32 e, id, flags;
 
 	if (f->head == NONE || (u32)f->qlen * q->nflows < q->st.backlog)
 		return;
@@ -389,48 +397,45 @@ static void overload_signal(struct aqm *q, struct aqm_flow *f)
 		drop(q, id, DR_OVLD);
 		return;
 	}
-	h = QP(q, f->head);
-	e = h->flags & PF_ECN;
-	if (e == 0 || e == 3 || (h->flags & PF_MARK) || ((q->cfg->feat & F_L4S) && (h->flags & PF_L4S)))
+	flags = q->link[f->head] >> 24;
+	e = flags & PF_ECN;
+	if (e == 0 || e == 3 || (flags & PF_MARK) || ((q->cfg->feat & F_L4S) && (flags & PF_L4S)))
 		return;
-	h->flags |= PF_MARK;
+	q->link[f->head] |= PF_MARK << 24;
 	q->st.mark_over++;
 }
 
 void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 fi, u32 hi, u32 now)
 {
 	struct aqm_flow *f = &q->flow[fi % AQM_NFLOW];
-	struct aqm_pkt *r = QP(q, id);
+	struct aqm_rec *r = QP(q, id);
 
 	if (!(q->cfg->feat & F_HOSTS))
 		hi = 0;
 	hi %= AQM_NHOST;
-	p->next = NONE;
 	p->flags &= ~PF_MARK;
 	if ((p->flags & PF_ECN) == 1 || (p->flags & PF_ECN) == 3)
 		p->flags |= PF_L4S;
 	else
 		p->flags &= ~PF_L4S;
-	r->w0 = p->w0;
-	r->ts = now;
-	if (p->flags & PF_PACK)
-		r->ack = p->ack;
-	r->w3 = p->w3;
+	q->link[id] = (u32)p->flags << 24 | (p->len & 0xfffu) << 12;
+	r->when = (now & ~0xffu) | p->tx;
 	q->st.enq++;
 
 	/* ACK filter: an older pure ACK of the same flow at the tail is replaced by this one */
-	if (q->ackf && (p->flags & PF_PACK) && f->tail != NONE) {
-		u32 t = f->tail;
-		struct aqm_pkt *o = QP(q, t);
+	if (q->ackf && (p->flags & PF_PACK)) {
+		u32 t = f->tail, l = t != NONE ? q->link[t] : 0;
 
-		if ((o->flags & PF_PACK) && o->sig == p->sig && (s32)(p->ack - o->ack) > 0) {
+		r->ack = p->ack;
+		r->sig = p->sig;
+		if ((l & PF_PACK << 24) && QP(q, t)->sig == p->sig && (s32)(p->ack - QP(q, t)->ack) > 0) {
 			if (f->tail_prev == NONE)
 				f->head = id;
 			else
-				QP(q, f->tail_prev)->next = id;
+				link_to(q, f->tail_prev, id);
 			f->tail = id;
 			f->bytes += p->len;
-			f->bytes -= o->len;
+			f->bytes -= l >> 12 & 0xfff;
 			note_fat(q, fi % AQM_NFLOW);
 			q->st.backlog++;	/* drop() takes the replaced one off again */
 			drop(q, t, DR_ACK);
@@ -441,7 +446,7 @@ void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 fi, u32 hi, u32 n
 	if (f->tail == NONE) {
 		f->head = id;
 	} else {
-		QP(q, f->tail)->next = id;
+		link_to(q, f->tail, id);
 	}
 	f->tail_prev = f->tail;
 	f->tail = id;
@@ -670,7 +675,7 @@ u32 aqm_flush_one(struct aqm *q)
 	for (i = 0; i < AQM_NFLOW; i++) {
 		id = pop(q, &q->flow[i]);
 		if (id != NONE) {
-			q->cur.w3 = QP(q, id)->w3;
+			load(q, id);
 			q->st.backlog--;
 			return id;
 		}

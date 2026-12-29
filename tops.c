@@ -92,7 +92,7 @@ typedef char pkt_pool_in_sram[(PKTBASE + NPKTBUF * BUFSZ <= 0x09800000u) ? 1 : -
 #define DNID		(DNBUF + NINJ)		/* 4096 */
 #define DCHUNK		0x400000u
 #define DHDR		0x09700000u		/* 128 bytes per id (96 used) */
-#define DREC		0x09780000u		/* 16 bytes per id: struct aqm_pkt */
+#define DREC		0x09780000u		/* 16 bytes per id: struct aqm_rec */
 #define DINFO		0x09790000u		/* 20 bytes per id */
 #define DINJ		0x097a4000u		/* the 32 test frames, BUFSZ each */
 #define HDRLEN		96u
@@ -100,7 +100,7 @@ typedef char pkt_pool_in_sram[(PKTBASE + NPKTBUF * BUFSZ <= 0x09800000u) ? 1 : -
 typedef char dram_layout[(DHDR + DNID * 128u <= DREC && DREC + DNID * 16u <= DINFO && DINFO + DNID * 20u <= DINJ &&
 			  DINJ + NINJ * BUFSZ <= 0x09800000u && DNBUF == 2 * 2048u - NINJ) ? 1 : -1];
 
-/* per core, at a fixed place in its DTCM (above the scheduler state, below the stack); filled by pool_load() */
+/* per core, at a fixed place in its DTCM (between struct aqm_cfg and the scheduler state); filled by pool_load() */
 struct pool {
 	u32 dram;	/* 1: frames in DRAM (D3); 0: frames in the packet SRAM */
 	u32 ch[2];	/* the DRAM chunks */
@@ -110,7 +110,11 @@ struct pool {
 	u32 hp;		/* this core's HPDMA channel (cluster instance, channel = core) */
 	u32 hp_err;	/* HPDMA jobs that did not finish in time */
 };
+#ifdef MGMT
 #define POOL		((struct pool *)(DTCM + 0x6800))
+#else
+#define POOL		((struct pool *)(DTCM + 0x3c0))
+#endif
 
 static inline u32 chunk_ok(u32 a)
 {
@@ -286,12 +290,19 @@ struct shcfg {
 
 /* DTCM layout: words 0-127 for results/statistics (read by the host with debugfs mem), aqm state from 0x400 */
 #define OUTW		((volatile u32 *)DTCM)
-#define ACFG		((struct aqm_cfg *)(DTCM + 0x200))	/* schedulers: 284 bytes, below 0x400 */
+#define ACFG		((struct aqm_cfg *)(DTCM + 0x200))	/* schedulers: 284 bytes, below POOL */
 #define QSTATE		((struct aqm *)(DTCM + 0x400))
-/* the aqm state must end well below the stack (top of DTCM, 0x40008000; the RX cores need about 3 KiB of it) */
-typedef char aqm_fits[(0x200 + sizeof(struct aqm_cfg) <= 0x400 && 0x400 + sizeof(struct aqm) <= 0x6800) ? 1 : -1];
-#define STAQ		((struct stas *)(DTCM + 0x5c00))	/* download scheduler */
-typedef char stas_fit[(0x400 + sizeof(struct aqm) <= 0x5c00 && 0x5c00 + sizeof(struct stas) <= 0x6800) ? 1 : -1];
+#define STAQ		((struct stas *)(DTCM + 0x6f40))	/* download scheduler */
+/*
+ * The stack grows down from the top of the DTCM, 0x40008000. The schedulers leave it at least 1 KiB and need about half
+ * of that (gcc -fstack-usage: tops_main() 400 bytes, below it 112 for sta_look(), aqm_dequeue() or aqm_enqueue() and
+ * overflow()). The RX cores need more, but their state ends far below.
+ */
+#define STACK_MIN	0x400u
+typedef char aqm_fits[(0x200 + sizeof(struct aqm_cfg) <= 0x3c0 && 0x3c0 + sizeof(struct pool) <= 0x400 &&
+		       0x400 + sizeof(struct aqm) <= 0x6f40) ? 1 : -1];
+typedef char ids_fit[DNID <= AQM_NLINK ? 1 : -1];
+typedef char stas_fit[0x6f40 + sizeof(struct stas) <= 0x8000 - STACK_MIN ? 1 : -1];
 
 static inline u32 ccount(void)
 {
@@ -617,7 +628,8 @@ static inline void rx_publish(u32 c, const u32 *qh, u32 num)
 	wrp(C_RXSEQ(c), num);
 }
 
-static void rx_core(u32 c, u32 *wl)
+/* noinline: its 1.1 KiB of stack must not end up in tops_main(), where the schedulers would need them too */
+static __attribute__((noinline)) void rx_core(u32 c, u32 *wl)
 {
 	u32 torn[2] = { 0, 0 };		/* RX words 4-7 that came late, and that did not come */
 	u32 miss = 0;			/* of those that did not come, how many more than frames that had them */
