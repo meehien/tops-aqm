@@ -9,9 +9,6 @@
 
 #include "aqm.h"
 
-#define MINRX	34	/* Ethernet and an IPv4 header: the shortest frame the PPE offloads */
-#define MINTX	60	/* the shortest frame to hand to the hardware (without FCS) */
-
 #define PW	24	/* words kept: 96 bytes cover Ethernet + 2 VLAN tags + IPv6 + TCP with timestamps */
 
 struct frame {
@@ -218,24 +215,6 @@ static inline void set_ce(u32 base, u32 l3, u32 v6)
 		wb(base, l3 + 10, hc >> 8);
 		wb(base, l3 + 11, hc & 0xff);
 	}
-}
-
-/* does the IPv4 total length fit the frame length? Up to the Ethernet minimum a frame may be longer than its packet */
-static inline u32 head_fits(struct frame *f)
-{
-	u32 w3 = fw(f, 3), w4 = fw(f, 4), tot;		/* classify() needs them too */
-
-	if ((w3 & 0xffff) != 0x0008)		/* EtherType bytes 12-13 not 0x0800 */
-		return 1;
-	tot = ((w4 & 0xff) << 8) | ((w4 >> 8) & 0xff);
-	return tot + 14 == f->len || (f->len <= MINTX && tot + 14 < f->len);
-}
-
-/* zeros from byte len up to MINTX of the frame at base */
-static inline void pad_head(u32 base, u32 len)
-{
-	for (; len < MINTX; len++)
-		wb(base, len, 0);
 }
 
 #endif
