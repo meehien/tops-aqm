@@ -37,6 +37,7 @@ typedef unsigned char u8;
 #define F_OVLD_DROP	64u	/* the overload signal drops the flow's head instead of marking it (with F_ECN off) */
 #define F_SHARE_QUEUE	128u	/* a flow stays in the queue at its hash, even if another one is there */
 #define F_SHARE_POOL	256u	/* no part of the pool is promised to a direction: tops.c */
+#define F_INPLACE	512u	/* command 0x16 sets what command 0x1f 1 sets: tops.c */
 
 /* drop reasons (aqm.drop callback) */
 #define DR_CODEL	0

@@ -251,9 +251,11 @@ static inline u32 ret_to(void)
  * Heads read in place (command 0x1f), in the RX core's own DTCM (debugfs mem, core 0 and 1): the state at the last
  * start (pool.map: 0 not asked for, 1 on, 2 asked for but not possible). Frames that are padded (S_RX_SHORT) get a
  * copy all the same. Words 112 to 115 hold an exception of a core that runs with the map: cause, pc, address, count
- * (map.S); they are cleared when a core turns the map on, so that they outlive a reload by the host's watchdog.
+ * (map.S); they are cleared when a core turns the map on, so that they outlive a reload by the host's watchdog. With
+ * F_INPLACE the map is on again right after the reload: words 108 to 111 keep the last one that was cleared.
  */
 #define O_RX_MAP	8
+#define O_RX_OLDEXC	108
 #define O_RX_EXC	112	/* EXC in map.S */
 #define O_RX_CHK	116	/* command 0x1f 3: heads compared, heads that differed, place and difference of the last */
 #define S_RX_LATE	24	/* frames that arrived after the stop: dropped, buffer posted again */
@@ -540,10 +542,13 @@ static inline u32 map_ok(u32 a)
 /* the vectors, the map and the cache ways on; 0: the core did not take them, and everything is as it was */
 static u32 map_start(struct pool *p)
 {
-	u32 k;
+	u32 k, n = OUTW[O_RX_EXC + 3];
 
-	for (k = 0; k < 4; k++)		/* what an exception of an earlier start or another image left there */
+	for (k = 0; k < 4; k++) {	/* what an exception of an earlier start or another image left there */
+		if (n)
+			OUTW[O_RX_OLDEXC + k] = OUTW[O_RX_EXC + k];
 		OUTW[O_RX_EXC + k] = 0;
+	}
 	p->vec = vecbase();
 	p->memctl = map_rsr(0);
 	p->cadis = map_rsr(1);
@@ -2667,7 +2672,11 @@ static u32 command(u32 cmd, u32 arg)
 	case 0x13: CFG->target_us = arg; return 0;
 	case 0x14: CFG->interval_us = arg; return 0;
 	case 0x15: CFG->l4s_us = arg; return 0;
-	case 0x16: CFG->feat = arg; return 0;
+	case 0x16:
+		CFG->feat = arg;
+		if (arg & F_INPLACE)	/* the host sends this one at every start, also when its supervisor starts us again */
+			CFG->inplace = 1;
+		return 0;
 	case 0x17: CFG->qid[(arg >> 8) & 0xf] = arg & 0xff; return 0;
 	case 0x18: CFG->cap_req = arg > 3200 ? 3200 : (arg < 64 ? 64 : arg); return 0;
 	case 0x19: CFG->overhead = arg; return 0;
