@@ -4,9 +4,15 @@
 
 void sta_target(struct stas *l, u32 target)
 {
+	u32 k;
+
 	l->target = (target & 0xffff) > STA_TARGET_MAX ? STA_TARGET_MAX : target & 0xffff;
 	l->bursts = target >> 16 & 7 ? target >> 16 & 7 : STA_BURSTS;
 	l->share = !!(target & STA_SHARE);
+	if (l->doze && !(target & STA_DOZE))
+		for (k = 1; k < STA_N; k++)
+			l->s[k].doze = 0;
+	l->doze = !!(target & STA_DOZE);
 }
 
 void sta_init(struct stas *l, u32 mhz, u32 target, u32 now)
@@ -31,6 +37,7 @@ static void sta_clear(struct stas *l, u32 k)
 
 	s->est = 0;
 	s->probe = 0;
+	s->quiet = 0;
 	l->hold &= ~(1u << k);
 }
 
@@ -56,6 +63,7 @@ u32 sta_get(struct stas *l, u32 wcid, u32 port)
 	s->fresh = 1;
 	s->idle = 0;
 	s->lim = 0;
+	s->doze = 0;
 	s->in = s->fixed = 0;
 	s->bad = s->off = 0;
 	s->cnt = s->peak[0] = s->peak[1] = 0;
@@ -122,6 +130,12 @@ static u32 sta_floor(const struct stas *l, const struct sta *s, u32 burst)
 	return more > burst + burst / 2 ? more : burst + burst / 2;
 }
 
+/* a station that dozed a short time ago may do so at any time */
+static u32 sta_doze_limit(const struct sta *s, u32 lim)
+{
+	return s->doze && !s->off && (!lim || lim > STA_DOZE_LIM) ? STA_DOZE_LIM : lim;
+}
+
 /*
  * what the chip sends in the target time, at the highest rate of the last 1 to 2 s, but not less than sta_floor() of
  * what comes back at once, and of twice that during a try (sta_try())
@@ -136,7 +150,7 @@ static void sta_limit(struct stas *l, struct sta *s)
 	if (!s->wait && l->windows % STA_WINDOWS < STA_TRY)
 		burst *= 2;
 	if (!peak || !l->target || s->off) {
-		s->lim = 0;
+		s->lim = sta_doze_limit(s, 0);
 		return;
 	}
 	if (peak > 0xffff)
@@ -149,6 +163,31 @@ static void sta_limit(struct stas *l, struct sta *s)
 		s->lim = STA_LIM_MIN;
 	if (s->lim > STA_LIM_MAX)
 		s->lim = STA_LIM_MAX;
+	s->lim = sta_doze_limit(s, s->lim);
+}
+
+/* a look at a station from which @n frames came back: does it doze? */
+static void sta_quiet(struct stas *l, struct sta *s, u32 n)
+{
+	if (n || s->est < STA_DOZE_MIN) {
+		s->quiet = 0;
+		return;
+	}
+	if (s->quiet < STA_DOZE_LOOKS) {
+		if (++s->quiet < STA_DOZE_LOOKS)
+			return;
+		l->st.dozes++;
+	}
+	if (!l->doze)
+		return;
+	s->doze = STA_DOZE_TIME;
+	sta_limit(l, s);
+}
+
+/* a doze is no stall. But once something came back after a probe it is over, or the count is wrong: see sta_stall() */
+static u32 sta_patience(const struct sta *s)
+{
+	return s->doze && !(s->probe && s->back) ? STA_DOZE_STALL : STA_STALL;
 }
 
 /*
@@ -248,6 +287,8 @@ static void sta_window(struct stas *l)
 				s->off = STA_OFF;
 			}
 		}
+		if (s->doze)
+			s->doze--;
 		sta_limit(l, s);
 		if (!s->lim)
 			s->probe = 0;
@@ -294,7 +335,7 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
 			l->blind = 1;
 			l->hold = 0;
 			for (k = 1; k < STA_N; k++)
-				l->s[k].lim = l->s[k].probe = 0;
+				l->s[k].lim = l->s[k].probe = l->s[k].doze = 0;
 		}
 		sta_held(l, now);
 		return;
@@ -366,6 +407,7 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
 			if (!s->lim)
 				sta_limit(l, s);	/* the first frames of a download: do not wait for the window */
 		}
+		sta_quiet(l, s, n);
 		if (l->port[s->port].drain) {
 			l->hold |= 1u << k;
 			s->t_out = now;
@@ -373,14 +415,15 @@ void sta_look(struct stas *l, const u32 *page, u32 now)
 			if (!s->lim) {
 				l->hold &= ~(1u << k);
 			} else if (!s->probe && s->est <= s->lim - s->lim / 8) {
-				if (n && l->target && sta_starved(l, s, n, burst) && s->lim < STA_LIM_MAX) {
+				if (n && l->target && !s->doze && sta_starved(l, s, n, burst) &&
+				    s->lim < STA_LIM_MAX) {
 					/* the chip may have run out of frames before we heard of it */
 					s->peak[0] = 2 * (s->lim * STA_WINDOW / l->target);
 					sta_limit(l, s);
 					l->st.starved++;
 				}
 				l->hold &= ~(1u << k);
-			} else if (now - s->t_out > STA_STALL * l->mhz) {
+			} else if (now - s->t_out > sta_patience(s) * l->mhz) {
 				sta_stall(l, k, now);
 			}
 		} else if (!s->probe && s->lim && s->est >= s->lim) {

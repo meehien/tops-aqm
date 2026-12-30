@@ -1555,6 +1555,10 @@ static struct simsta {
 	u32 merge;		/* so many frames share a token and an event */
 	u32 ahead;		/* A-MPDUs that the chip has ready besides the one in the air */
 	u32 share;		/* stations that take turns in the channel */
+	u32 away, every;	/* it dozes for so many of so many us, and the chip only keeps STA_DOZE_KEEP frames */
+	u32 slows;		/* so many us after a loss the sender stops until frames are sent again, 0: never */
+	u32 t_loss;		/* since the first of them */
+	double drop;		/* the others */
 	u32 in_chip, air, t_air;	/* us left */
 	u32 ready[2];
 	double credit;
@@ -1563,6 +1567,7 @@ static struct simsta {
 } sim[SIM_N];
 static u32 page[1024], sim_now, sim_t, sim_lag;	/* us */
 static int sim_blind;
+static u32 sim_other;	/* tokens of frames that are not counted, from the CPU */
 
 static void sim_init(u32 target, u32 lag)
 {
@@ -1574,6 +1579,7 @@ static void sim_init(u32 target, u32 lag)
 	sim_t = 0;
 	sim_now = 0xfff00000;			/* and so does the time */
 	sim_lag = lag;
+	sim_other = 0;
 	sim_blind = 0;
 	for (u32 i = 0; i < SIM_N; i++)
 		sim[i].merge = sim[i].share = 1;
@@ -1582,7 +1588,7 @@ static void sim_init(u32 target, u32 lag)
 
 static u32 sim_used(u32 port)
 {
-	u32 i, n = 0;
+	u32 i, n = sim_other;
 
 	for (i = 2 * port; i < 2 * port + 2; i++)
 		n += (sim[i].in_chip + sim[i].merge - 1) / sim[i].merge;
@@ -1596,13 +1602,17 @@ static void sim_run(u32 ms)
 	u32 end = sim_t + ms * 1000, i, k;
 
 	for (i = 0; i < SIM_N; i++)
-		sim[i].got = sim[i].wait = sim[i].waitn = 0;
+		sim[i].got = sim[i].drop = sim[i].wait = sim[i].waitn = 0;
 	for (; sim_t < end; sim_t += SIM_STEP, sim_now += SIM_STEP * MHZ) {
 		for (i = 0; i < SIM_N; i++) {
 			struct simsta *s = &sim[i];
+			u32 dozes = s->every && sim_t % s->every < s->away, keep = dozes ? STA_DOZE_KEEP : 2263;
 
 			/* the scheduler: as much as is offered and the limit allows */
-			s->credit += s->load * SIM_STEP / 1000;
+			if (s->t_loss)
+				s->t_loss += SIM_STEP;
+			if (!s->slows || s->t_loss <= s->slows)
+				s->credit += s->load * SIM_STEP / 1000;
 			while (s->credit >= 1) {
 				s->credit--;
 				k = sta_get(&SL, 1 + i, i / 2);
@@ -1612,10 +1622,14 @@ static void sim_run(u32 ms)
 				sta_sent(&SL, k, sim_now);
 				if (rnd01() < s->lost)
 					continue;
-				if (s->in_chip < 2263)	/* the most seen on an R4 Pro. More is dropped, with an event */
-					s->in_chip++;
-				else
-					s->late[(sim_t / 1000 + sim_lag) % 64]++;
+				s->in_chip++;
+			}
+			if (s->in_chip > keep) {	/* 2263: the most seen on an R4 Pro. More is dropped, with an event */
+				s->late[(sim_t / 1000 + sim_lag) % 64] += s->in_chip - keep;
+				s->drop += s->in_chip - keep;
+				s->in_chip = keep;
+				if (!s->t_loss)
+					s->t_loss = 1;
 			}
 			/* the radio: A-MPDUs of up to 5.4 ms and 256 frames, 0.4 ms between them */
 			if (s->t_air) {
@@ -1625,11 +1639,12 @@ static void sim_run(u32 ms)
 
 					s->in_chip -= n;
 					s->got += n;
+					s->t_loss = 0;
 					s->late[(sim_t / 1000 + sim_lag) % 64] += n;
 					s->air = 0;
 				}
 			}
-			if (!s->t_air && s->rate && s->in_chip) {
+			if (!s->t_air && s->rate && s->in_chip && !dozes) {
 				u32 max = s->rate * 5.4 < 256 ? s->rate * 5.4 + 1 : 256, left = s->in_chip, turn;
 
 				if (s->ahead) {
@@ -2303,6 +2318,109 @@ static u32 ring_at(u32 p, u32 crx, u32 used)
 	return SL.full;
 }
 
+/*
+ * A station looks for other networks for 7 s, away for 100 ms of each 218 ms, as measured on an R4 Pro. Frames are lost
+ * the first time and then one a doze at most, and it still gets many while it is there. Without STA_DOZE it is only
+ * counted. A sender that does not slow down hides it.
+ */
+static void t_sta_doze_one(u32 target, u32 lag, u32 slows)
+{
+	u32 dozes, on = target & STA_DOZE && slows;
+	double first, got;
+
+	sim_init(target, lag);
+	sim[0].rate = 200;
+	sim[0].load = 70;
+	sim[0].slows = slows;
+	sim_run(2180);
+	CHECK(!SL.st.dozes && !sim[0].drop, "target %#x lag %u: %u dozes too early", target, lag, SL.st.dozes);
+	sim[0].away = 100000;
+	sim[0].every = 218000;
+	sim_run(218);
+	first = sim[0].drop;
+	sim_run(31 * 218);
+	dozes = SL.st.dozes;
+	got = sim[0].got / (31 * 218);
+	printf("  target %#8x, events %u ms late%s: dozed %2u times, %4.0f frames lost, then %6.0f, %2.0f frames/ms\n",
+	       target, lag, slows ? "" : ", UDP", dozes, first, sim[0].drop, got);
+	CHECK(dozes == (slows ? 32 : 0), "target %#x lag %u: %u dozes", target, lag, dozes);
+	CHECK(first > 100, "target %#x lag %u: the first one was free", target, lag);
+	CHECK(on == (sim[0].drop < 32), "target %#x lag %u: %.0f frames lost later", target, lag, sim[0].drop);
+	CHECK(got > 15, "target %#x lag %u: only %.0f frames/ms", target, lag, got);
+	sim[0].every = 0;
+	sim_run(700);
+	CHECK(!on || SL.s[2].lim == STA_DOZE_LIM, "target %#x: limit %u just after", target, SL.s[2].lim);
+	sim_run(600);
+	CHECK(!SL.s[2].doze && (target & 0xffff ? SL.s[2].lim > STA_DOZE_LIM : !SL.s[2].lim), "target %#x: limit %u later",
+	      target, SL.s[2].lim);
+	CHECK(SL.st.dozes == dozes, "target %#x: %u dozes when it was back", target, SL.st.dozes - dozes);
+}
+
+static void t_sta_doze(void)
+{
+	u32 lag, i;
+
+	for (lag = 1; lag <= 2; lag++) {
+		t_sta_doze_one(0, lag, 5000);
+		t_sta_doze_one(STA_DOZE, lag, 5000);
+		t_sta_doze_one(STA_DOZE | 16000, lag, 5000);
+	}
+	t_sta_doze_one(STA_DOZE, 1, 0);
+	/* it sleeps for good: a few frames from time to time, in case the count is wrong, and all when it is back */
+	sim_init(STA_DOZE, 1);
+	sim[0].rate = 200;
+	sim[0].load = 70;
+	sim[0].slows = 5000;
+	sim_run(1000);
+	sim[0].away = sim[0].every = 1u << 31;
+	sim_run(500);
+	sim_run(10000);
+	printf("  asleep for 10 s: %.0f frames lost\n", sim[0].drop);
+	CHECK(sim[0].drop <= 41 * STA_PROBE, "%.0f frames for a station that sleeps", sim[0].drop);
+	sim[0].every = 0;
+	sim_run(100);
+	CHECK(sim[0].got > 40 * 25, "only %.0f frames after it woke up", sim[0].got);
+	/* the count is far too high, and the tokens in use do not show it: a probe has to, with one station and with two */
+	for (i = 1; i <= 2; i++) {
+		sim_init(STA_DOZE, 1);
+		sim[0].rate = sim[1].rate = 200;
+		sim[0].load = 30;
+		sim[1].load = i == 2 ? 30 : 0;
+		sim_run(1000);
+		sim_other = 4000;
+		SL.s[2].est += 1500;
+		sim[0].load = 0;		/* a pause of the sender looks like a doze then */
+		sim_run(50);
+		CHECK(SL.s[2].doze, "%u stations: no doze", i);
+		sim[0].load = 30;
+		sim_run(500);
+		sim_run(1000);
+		printf("  1500 frames too many in the count, %u stations: then %.0f frames/ms\n", i, sim[0].got / 1000);
+		CHECK(sim[0].got > 25 * 1000, "%u stations: only %.0f frames in 1 s", i, sim[0].got);
+	}
+	/* turned off, while it is held: no limit is left after a window */
+	sim_init(STA_DOZE, 1);
+	sim[0].rate = 200;
+	sim[0].load = 70;
+	sim[0].slows = 5000;
+	sim_run(1000);
+	sim[0].away = sim[0].every = 1u << 31;
+	sim_run(100);
+	CHECK(SL.s[2].lim == STA_DOZE_LIM, "limit %u", SL.s[2].lim);
+	sta_target(&SL, 0);
+	sim_run(21);
+	CHECK(!SL.s[2].lim && !SL.s[2].doze && !SL.hold, "turned off: limit %u", SL.s[2].lim);
+	/* five slow stations take turns of 29 ms: none of them dozes */
+	sim_init(STA_DOZE, 2);
+	for (i = 0; i < SIM_N; i++) {
+		sim[i].rate = 16;
+		sim[i].load = 10;
+		sim[i].share = 5;
+	}
+	sim_run(10000);
+	CHECK(!SL.st.dozes, "%u dozes in a full channel", SL.st.dozes);
+}
+
 /* sta_ring(): a full ring holds the stations at its port, and only these */
 static void t_ring(void)
 {
@@ -2476,6 +2594,7 @@ int main(void)
 	}
 	t_sta_target();
 	t_sta_share();
+	t_sta_doze();
 	t_sta_starved();
 	t_promise();
 	t_ring();

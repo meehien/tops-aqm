@@ -25,6 +25,11 @@
  *   see the events, or a station that sleeps, ends up without a limit and never without frames.
  * - When this has to correct much of what it counted, for two seconds, then frames and events do not match (more than
  *   one frame in a token, say): no limit for this station for STA_OFF.
+ * - A station may leave the channel for 100 ms, to look for other networks, and the chip takes it for asleep. The chip
+ *   then keeps STA_DOZE_KEEP frames of it and drops all others, five times a second as long as the search goes on. So with
+ *   bit 20 of the target, a station that has frames in the chip and gets none of them for STA_DOZE_LOOKS has a limit below
+ *   that, until this has not happened for STA_DOZE_TIME. Only the first time costs frames then. This works without a
+ *   target, too. The dropped frames come back as well, and hide it as long as the sender does not slow down: TCP does.
  * - What went into the chip before this program was started is not in the count, and as long as frames wait for the station
  *   it would never be. So a port that has many tokens in use then gets nothing until they are free, or for STA_DRAIN.
  * - A port that was started again has nothing of what went in before. And without a good copy of the page for STA_BLIND
@@ -64,15 +69,25 @@
 #define STA_PROBE	32u
 #define STA_EST_MAX	0x3fffu		/* more than the tokens of a port */
 
+#define STA_DOZE	(1u << 20)	/* in the target: a limit for stations that doze */
+#define STA_DOZE_KEEP	128u		/* the chip drops what a dozing station has beyond that (MT7996) */
+#define STA_DOZE_LIM	112u		/* and there may be some from the CPU, which are not in the count */
+#define STA_DOZE_MIN	16u		/* frames in the chip: fewer may be an error */
+#define STA_DOZE_LOOKS	70u		/* 35 ms at 500 us each: longer than a turn of five stations */
+#define STA_DOZE_TIME	50u		/* windows */
+#define STA_DOZE_STALL	250000u		/* us, as STA_STALL */
+
 /* sta_ring() */
 #define RING_N		1024u		/* MTK_WED_WDMA_RING_SIZE of the driver */
 #define RING_FULL	64u		/* frames; no more than 3 were seen as long as the chip takes them */
 
 struct sta {
 	u16 wcid;
-	u8 used;
-	u8 port;	/* 0: WDMA0, 1: WDMA1 */
-	u8 fresh;	/* done is not known yet */
+	u8 used : 1;
+	u8 port : 1;	/* 0: WDMA0, 1: WDMA1 */
+	u8 fresh : 1;	/* done is not known yet */
+	u8 quiet;	/* looks in which none of the frames in the chip came back */
+	u8 doze;	/* windows for which it still counts as dozing */
 	u8 idle;	/* windows without a frame to it */
 	u8 probe;	/* held, nothing came back: got frames all the same */
 	u8 allow;	/* that many are left of them */
@@ -103,6 +118,7 @@ struct sta_stats {
 	u32 restarts;	/* of a port */
 	u32 off;	/* a station got no limit for STA_OFF */
 	u32 blind;	/* no copy of the page for STA_BLIND: all let go */
+	u32 dozes;	/* a station dozed, also counted without STA_DOZE */
 };
 
 struct stas {
@@ -110,6 +126,7 @@ struct stas {
 	u32 target;	/* us, 0: only count */
 	u32 bursts;	/* and at least so many times what comes back at once */
 	u32 share;	/* the last of them by the station's share of the radio (STA_SHARE) */
+	u32 doze;	/* STA_DOZE: a limit for them, not only a count */
 	u32 blind;	/* no page for STA_BLIND */
 	u32 hold;	/* the stations that have enough */
 	u32 t_look, t_window, windows;
@@ -136,7 +153,10 @@ struct stas {
 	struct sta s[STA_N];
 };
 
-/* @target: us, up to STA_TARGET_MAX, 0: only count; bits 18:16: l->bursts, 0: STA_BURSTS; bit 19: STA_SHARE */
+/*
+ * @target: us, up to STA_TARGET_MAX, 0: only count; bits 18:16: l->bursts, 0: STA_BURSTS; bit 19: STA_SHARE; bit 20:
+ * STA_DOZE
+ */
 void sta_init(struct stas *l, u32 mhz, u32 target, u32 now);
 void sta_target(struct stas *l, u32 target);	/* may change at any time */
 /* the station with this wcid at this port, 0 if it cannot have a limit */

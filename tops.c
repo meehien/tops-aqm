@@ -1262,7 +1262,7 @@ static void sta_stats(u32 st, u32 *last)
 	struct stas *l = STAQ;
 	u32 k;
 
-	wr(st + 4 * S_SC_STA, l->target);
+	wr(st + 4 * S_SC_STA, CFG->sta_us);
 	wr(st + 4 * S_SC_STATAG, 0x31415453);
 	for (k = 0; k < sizeof(l->st) / 4; k++)
 		wr(st + 4 * (S_SC_STAST + k), ((u32 *)&l->st)[k]);
@@ -2702,7 +2702,7 @@ static u32 command(u32 cmd, u32 arg)
 		CFG->done = arg;
 		return 0;
 	case 0x28:
-		if ((arg & 0xffff) > STA_TARGET_MAX || arg >> 20)
+		if ((arg & 0xffff) > STA_TARGET_MAX || arg >> 21)
 			return 0x12;
 		CFG->sta_us = arg;
 		return CFG->done ? 0 : 0x13;
