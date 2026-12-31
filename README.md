@@ -18,7 +18,7 @@ There are no rate limits per device or class, no tunnels and no telemetry beyond
 ## Requirements
 
 You need an MT7988 board with the mtk-npu driver of
-[meehien/BPI-Router-Linux](https://github.com/meehien/BPI-Router-Linux), where issue #68 powers the cluster and loads
+[meehien/linux-bpi](https://github.com/meehien/linux-bpi), where issue #68 powers the cluster and loads
 the images. #74 runs tops-aqm as a service (start at boot, heartbeat, restart after a hang) and steers the offloaded
 flows to it. #78 gives it two DRAM chunks of 4 MiB for the frames, and without it the frames stay in the 1 MiB
 packet SRAM.
@@ -31,7 +31,7 @@ runtime under it.
 
 ## Build
 
-    make CROSS=/path/to/xtensa-dc233c_zephyr-elf/bin/xtensa-dc233c_zephyr-elf- VER=aqm-7
+    make CROSS=/path/to/xtensa-dc233c_zephyr-elf/bin/xtensa-dc233c_zephyr-elf- VER=aqm-9
     make -C test
 
 The first command gives `tops-aqm-offload.img` for cores 0-3 and `tops-aqm-mgmt.img` for the management core, in
@@ -99,7 +99,7 @@ The RX core reads about ten words of the frame. It parses Ethernet with up to tw
 Frames with IPv6 extension headers go through as a non-IP flow. The flow is the PPE's FOE hash folded to 256 buckets.
 The host is the LAN side address, so for downloads it is the destination address. For IPv6 uploads it is the source
 address. IPv4 uploads already carry the WAN address after NAT, which is why for them the host is the device stamp
-that the kernel writes into the PPE entry (BPI-Router-Linux #74).
+that the kernel writes into the PPE entry (linux-bpi #74).
 
 The schedulers keep all their state in their own DTCM. Hosts are served round robin with a quantum of 1514 bytes,
 and inside a host its flows use fq_codel's new and old lists.
@@ -137,17 +137,26 @@ through QDMA to the drop port. It gets none behind a frame that had no words of 
 How many there were is in the first word at 0x0983c400 after command 0x22.
 
 The hardware fills the four RX rings in turn, and two cores empty them. The RX cores number the frames by their place in
-the rings and the schedulers take them by number, so a flow stays in order. If the turn ever breaks, the program goes
-on without this, until the rings have agreed with the numbers for a while. Bit 8 of statistics word 1 shows whether the
-order is kept, the word at 0x0983c420 how often it was lost since the start.
+the rings, so that the schedulers can take them by number and a flow stays in order. If the turn ever breaks, the program
+goes on without the numbers until the rings have agreed with them for a while. Bit 8 of statistics word 1 shows whether
+the order is kept, and the word at 0x0983c420 counts how often it was lost since the start.
 
 ### What waits in the Wi-Fi chip
 
-The Wi-Fi chip has a long queue of its own for each station, about 100 ms in a full channel. `aqm_sta_us` limits it: the
-download scheduler sends a station no more than the chip gets rid of in this time, and the rest waits in the AQM. The
-program counts what it sends to a station, and Linux what the chip is done with, in a page that the program reads. As
-soon as this page does not tell anything useful, the limit is gone. `sta.h` has the details. It needs `aqm_dram=1`, and it
-is off by default. So far it has run only on a PC.
+The Wi-Fi chip has a long queue of its own for each station, which is about 100 ms in a full channel. The program counts
+what it sends to a station, so that it can compare this with what the chip is done with. Linux counts the second one in a
+page that the program reads (meehien/linux-bpi#158, needs `aqm_dram=1`). If the page has nothing useful in it all limits
+are gone, as described in `sta.h`.
+
+There are two limits, which `aqm_sta_us` sets. Both are off by default:
+
+- Bit 20 (`aqm_sta_us=1048576`) is for a station that dozes. A station which looks for other networks leaves the channel
+  for about 100 ms at a time, and the chip then drops all but about 128 of its frames. With this bit such a station gets
+  at most 112 frames until it has not dozed for a second, while the rest waits in the AQM. On an R4 Pro a download during
+  such a search went from 48 to between 245 and 286 Mbps.
+- Bits 15:0 are a time in us, so that the scheduler sends a station only what the chip gets rid of in this time. This
+  works as long as the chip does not drop frames by itself. With more UDP than the radio takes the count is wrong after
+  0.75 s, which is why I leave it at 0.
 
 ### Host commands
 
@@ -185,6 +194,12 @@ from the packet SRAM to DRAM brought the overflow drops of a download down from 
 download at 300 Mbps. 14 % of the download frames got CE,
 the average queue delay was 1.3 ms and the loss 2.4 %. With L4S off the loss was 6.0 %. These were single runs, so I
 would not read more than the direction into them.
+
+## Credits
+
+The four RX rings with the order of the frames, the CoDel clock, the flow queues, the promised part of the pool and all of
+`sta.c` are by Manuel Garcia. His patches and what he measured with each of them are on the branch `lab` of
+[bpi-r4-pro-patches](https://github.com/1904cruz-cell/bpi-r4-pro-patches).
 
 ## License
 

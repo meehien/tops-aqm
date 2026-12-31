@@ -17,4 +17,12 @@
 | frames below 60 bytes (a short frame whose VLAN tag the PPE took off) are padded, not dropped | done | #3 |
 | a CoDel clock that does not wrap within seconds | done | #5 |
 | a queue of its own for each flow while there is one (32 places from its hash on) | done | #6 |
-| a Wi-Fi download keeps its info words in front of a short frame for the WAN port | done | #4 |
+| a Wi-Fi download keeps its info words in front of a short frame for any other port | done | #4, #7 |
+| both RX cores and all four RX rings are used, the frames of a flow stay in order | done | #7 |
+| half of the buffer pool is promised to the directions in the ratio of their rates | done | #7 |
+| a limit of 112 frames for a Wi-Fi station that dozes (bit 20 of `aqm_sta_us`, off by default) | done | #7 |
+| a time limit for each Wi-Fi station (bits 15:0 of `aqm_sta_us`, off by default) | stops working when the chip drops frames | #7 |
+| a failed start or a stop with a full queue does not block the next start | done | #7 |
+| a new rate while the program runs, also for a limited time (commands 0x11, 0x12 and 0x26) | done | #7 |
+| frames past QDMA for some ports (command 0x1e, off by default) | experiment | #7 |
+| heads of the frames read in DRAM without a copy (feature bit 512, off by default) | experiment | #7 |
