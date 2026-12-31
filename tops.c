@@ -1038,6 +1038,7 @@ struct mstate {
 	u32 hb_stopped;		/* test (command 0x25): the heartbeat stops, the host supervisor must restart us */
 	u32 wdt_last;		/* last watchdog reload */
 	u32 txid[TXN];
+	u32 tx_info[3];		/* TX words 5-7 of the last frame for an info port, see tx_pass() */
 };
 /* read by the host (debugfs mem 0x300000 words 126/127): heartbeat about every millisecond, TX recoveries */
 #define HB_WORD		126
@@ -1165,6 +1166,7 @@ static u32 start(void)
 	m->ctx = m->done = 0;
 	m->tt[0] = m->tt[1] = 0;
 	m->rh[0] = m->rh[1] = 0;
+	m->tx_info[0] = m->tx_info[1] = m->tx_info[2] = 0;
 	m->sent = m->reclaimed = m->ringfull = m->loops = 0;
 	m->injected = 0;
 	m->recov = m->lost = m->failed = 0;
@@ -1217,14 +1219,25 @@ static void tx_pass(void)
 
 				wr(td + 16, ((tx & 0xf) << 16) | ((rd(RXINFO(id)) & 0xff) << 8) |
 					    (rd(RXINFO(id) + 4) & wm));
-				wr(td + 20, rd(RXINFO(id) + 8));
-				wr(td + 24, rd(RXINFO(id) + 12));
-				wr(td + 28, rd(RXINFO(id) + 16) & 0x7fffffffu);
+				m->tx_info[0] = rd(RXINFO(id) + 8);
+				m->tx_info[1] = rd(RXINFO(id) + 12);
+				m->tx_info[2] = rd(RXINFO(id) + 16) & 0x7fffffffu;
+				wr(td + 20, m->tx_info[0]);
+				wr(td + 24, m->tx_info[1]);
+				wr(td + 28, m->tx_info[2]);
 			} else {
+				/*
+				 * When a short frame follows a long one at once, the long one can leave the TDMA with
+				 * the words 5-7 of the short one, and a Wi-Fi download with the 0 of an ACK has no
+				 * station and is lost. The WAN port does not use these words (measured), so there they
+				 * stay as they were for the last frame with words of its own.
+				 */
+				u32 keep = (tx & 0xf) == CFG->wan_port;
+
 				wr(td + 16, (tx & 0xf) << 16);	/* final PSE port */
-				wr(td + 20, 0);
-				wr(td + 24, 0);
-				wr(td + 28, 0);
+				wr(td + 20, keep ? m->tx_info[0] : 0);
+				wr(td + 24, keep ? m->tx_info[1] : 0);
+				wr(td + 28, keep ? m->tx_info[2] : 0);
 			}
 			memw();
 			wr(td + 4, D_LEN(w0 >> 16) | D_LS0);
