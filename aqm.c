@@ -48,11 +48,9 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 {
 	u32 i;
 
-	q->pbase = (unsigned char *)q->pkt;
+	q->pbase = (unsigned char *)&q->link[AQM_NPKT];
 	q->pshift = 4;
 	q->npkt = AQM_NPKT;
-	for (i = 0; i < AQM_NPKT; i++)
-		QP(q, i)->next = NONE;
 	for (i = 0; i < AQM_NFLOW; i++) {
 		struct aqm_flow *f = &q->flow[i];
 
@@ -66,6 +64,7 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 		f->drop_next = 0;
 		f->count = f->lastcount = 0;
 		f->host = 0;
+		f->sta = 0;
 		f->ovl = NONE;
 	}
 	for (i = 0; i < AQM_NFLOW + AQM_WAYS - 1; i++)
@@ -83,6 +82,11 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 	}
 	q->hhead = q->htail = NONE;
 	q->clk = q->clk_last = q->clk_rem = 0;
+	q->kept = q->kept_tail = NONE;
+	q->kept_qlen = 0;
+	q->hold = 0;
+	q->hfat = NONE;
+	q->hfat_max = 0;
 	q->ackf = ackf;
 	q->cfg = c;
 	q->drop = drop;
@@ -95,12 +99,14 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 	q->st.mark_over = 0;
 	q->st.moved = q->st.shared = 0;
 	q->nflows = 0;
+	q->fat = NONE;
+	q->fat_max = 0;
 }
 
 /*
- * the records of packets 0..n-1 at base + (id << shift) instead of q->pkt (D3: in the packet SRAM, shared by both
- * schedulers). Nothing is cleared: aqm_enqueue() writes every field it reads later, and a clear here could wipe
- * records the other scheduler already uses.
+ * the records of packets 0..n-1 (n up to AQM_NLINK) at base + (id << shift) instead of behind link[] (D3: in the packet
+ * SRAM, shared by both schedulers). Nothing is cleared: aqm_enqueue() writes every field it reads later, and a clear
+ * here could wipe records the other scheduler already uses.
  */
 void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n)
 {
@@ -111,26 +117,46 @@ void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n)
 
 /* --- per-flow packet list ------------------------------------------------------------------------------------- */
 
+/* @next follows @id in the queue of a flow */
+static inline void link_to(struct aqm *q, u32 id, u32 next)
+{
+	q->link[id] = (q->link[id] & ~LINK_NEXT) | next;
+}
+
+/* take the head frame off; its length and flags are in q->cur then, load() fetches the rest */
 static u32 pop(struct aqm *q, struct aqm_flow *f)
 {
-	u32 id = f->head;
+	u32 id = f->head, l;
 
 	if (id == NONE)
 		return NONE;
-	f->head = QP(q, id)->next;
-	if (f->head == NONE)
-		f->tail = NONE;
+	l = q->link[id];
+	q->cur.len = l >> 12 & 0xfff;
+	q->cur.flags = l >> 24;
+	if (id == f->tail)
+		f->head = f->tail = NONE;
+	else
+		f->head = l & LINK_NEXT;
 	if (f->tail_prev == id)
 		f->tail_prev = NONE;	/* the queue is down to one frame: head == tail */
 	f->qlen--;
+	if (f->list > 2)
+		q->kept_qlen--;
 	if (!f->qlen) {
 		q->nflows--;
 		f->ovl = NONE;		/* an empty flow has no head to guard; ids are reused */
 		f->first_above = 0;	/* whoever emptied it: the next frames start a new interval */
 	}
-	f->bytes -= QP(q, id)->len;
-	QP(q, id)->next = NONE;
+	f->bytes -= q->cur.len;
 	return id;
+}
+
+static inline void load(struct aqm *q, u32 id)
+{
+	u32 when = QP(q, id)->when;
+
+	q->cur.ts = when & ~0xffu;
+	q->cur.tx = when;
 }
 
 static void drop(struct aqm *q, u32 id, u32 reason)
@@ -195,6 +221,52 @@ static void host_pop_head(struct aqm *q)
 	q->host[hi].nexth = NONE;
 }
 
+/* a flow goes on list 1 (new) or 2 (old) of its host, and the host among the active ones */
+static void flow_start(struct aqm *q, u32 fi, u32 list)
+{
+	u32 hi = q->flow[fi].host;
+	struct aqm_host *h = &q->host[hi];
+
+	flow_append(q, h, fi, list);
+	if (!h->active) {
+		h->active = 1;
+		h->deficit = q->cfg->quantum;
+		host_append(q, hi);
+	}
+}
+
+/* a flow whose station is held: list 3 or 4 for one that was on list 1 or 2 of its host */
+static void flow_keep(struct aqm *q, u32 fi, u32 list)
+{
+	q->flow[fi].nextf = NONE;
+	q->flow[fi].list = list;
+	q->kept_qlen += q->flow[fi].qlen;
+	if (q->kept_tail == NONE)
+		q->kept = fi;
+	else
+		q->flow[q->kept_tail].nextf = fi;
+	q->kept_tail = fi;
+}
+
+/* aqm_dequeue() takes a flow off its host when it gets to it, so this looks only at the flows that waited */
+void aqm_hold(struct aqm *q, u32 stas)
+{
+	u32 fi = q->kept, next;
+
+	q->hold = stas;
+	q->kept = q->kept_tail = NONE;
+	q->kept_qlen = 0;
+	for (; fi != NONE; fi = next) {
+		struct aqm_flow *f = &q->flow[fi];
+
+		next = f->nextf;
+		if (stas >> f->sta & 1)
+			flow_keep(q, fi, f->list);
+		else
+			flow_start(q, fi, f->list - 2);	/* an empty one (overflow()) leaves in aqm_dequeue() */
+	}
+}
+
 /* --- the place of a flow ----------------------------------------------------------------------------------------- */
 
 /*
@@ -214,6 +286,8 @@ u32 aqm_place(struct aqm *q, u32 hash, u32 tag)
 {
 	u32 w = hash / 32, b = hash % 32, k, idle;
 
+	if (q->cfg->feat & F_SHARE_QUEUE)	/* no tag is ever written then */
+		return hash;
 	for (k = hash + 1; k < hash + AQM_WAYS; k++)
 		if (q->tag[k] == tag)
 			return k % AQM_NFLOW;
@@ -241,19 +315,61 @@ u32 aqm_place(struct aqm *q, u32 hash, u32 tag)
 
 /* --- enqueue ---------------------------------------------------------------------------------------------------- */
 
-/* the longest flow by bytes loses its head frame (fq_codel's overflow behaviour) */
+/* a flow has grown: it is the one to drop from if it is longer now than the one overflow() keeps */
+static void note_fat(struct aqm *q, u32 fi)
+{
+	u32 bytes = q->flow[fi].bytes;
+
+	if (bytes > q->fat_max)
+		q->fat_max = bytes;
+	if (q->fat != NONE && bytes > q->flow[q->fat].bytes)
+		q->fat = fi;
+	if (q->hfat != NONE && q->flow[fi].list > 2 && bytes > q->flow[q->hfat].bytes) {
+		q->hfat = fi;
+		q->hfat_max = bytes;
+	}
+}
+
+/*
+ * What waits for a held station may be many flows, and none of them the longest. When it is more than half of all frames,
+ * it pays, and otherwise the longest flow does, held or not: neither side can push the other out
+ */
+static int kept_most(const struct aqm *q)
+{
+	return 2 * q->kept_qlen > q->st.backlog;
+}
+
 static void overflow(struct aqm *q)
 {
-	u32 i, best = NONE, most = 0, id;
+	u32 i, id, fi;
 
-	for (i = 0; i < AQM_NFLOW; i++)
-		if (q->flow[i].bytes > most) {
-			most = q->flow[i].bytes;
-			best = i;
+	if (q->fat == NONE || q->flow[q->fat].bytes < q->fat_max - (q->fat_max >> 2)) {
+		q->fat = NONE;
+		q->fat_max = 0;
+		for (i = 0; i < AQM_NFLOW; i++)
+			if (q->flow[i].bytes > q->fat_max) {
+				q->fat_max = q->flow[i].bytes;
+				q->fat = i;
+			}
+		if (q->fat == NONE)
+			return;
+	}
+	fi = q->fat;
+	if (q->flow[fi].list < 3 && kept_most(q)) {
+		if (q->hfat == NONE || q->flow[q->hfat].list < 3 ||
+		    q->flow[q->hfat].bytes < q->hfat_max - (q->hfat_max >> 2)) {
+			q->hfat = NONE;
+			q->hfat_max = 0;
+			for (i = q->kept; i != NONE; i = q->flow[i].nextf)
+				if (q->flow[i].bytes > q->hfat_max) {
+					q->hfat_max = q->flow[i].bytes;
+					q->hfat = i;
+				}
 		}
-	if (best == NONE)
-		return;
-	id = pop(q, &q->flow[best]);
+		if (q->hfat != NONE)
+			fi = q->hfat;
+	}
+	id = pop(q, &q->flow[fi]);
 	if (id != NONE)
 		drop(q, id, DR_OVER);
 }
@@ -268,8 +384,7 @@ static void overflow(struct aqm *q)
  */
 static void overload_signal(struct aqm *q, struct aqm_flow *f)
 {
-	struct aqm_pkt *h;
-	u32 e, id;
+	u32 e, id, flags;
 
 	if (f->head == NONE || (u32)f->qlen * q->nflows < q->st.backlog)
 		return;
@@ -282,45 +397,46 @@ static void overload_signal(struct aqm *q, struct aqm_flow *f)
 		drop(q, id, DR_OVLD);
 		return;
 	}
-	h = QP(q, f->head);
-	e = h->flags & PF_ECN;
-	if (e == 0 || e == 3 || (h->flags & PF_MARK) || ((q->cfg->feat & F_L4S) && (h->flags & PF_L4S)))
+	flags = q->link[f->head] >> 24;
+	e = flags & PF_ECN;
+	if (e == 0 || e == 3 || (flags & PF_MARK) || ((q->cfg->feat & F_L4S) && (flags & PF_L4S)))
 		return;
-	h->flags |= PF_MARK;
+	q->link[f->head] |= PF_MARK << 24;
 	q->st.mark_over++;
 }
 
-void aqm_enqueue(struct aqm *q, u32 id, u32 fi, u32 hi, u32 now)
+void aqm_enqueue(struct aqm *q, u32 id, struct aqm_pkt *p, u32 fi, u32 hi, u32 now)
 {
 	struct aqm_flow *f = &q->flow[fi % AQM_NFLOW];
-	struct aqm_pkt *p = QP(q, id);
+	struct aqm_rec *r = QP(q, id);
 
 	if (!(q->cfg->feat & F_HOSTS))
 		hi = 0;
 	hi %= AQM_NHOST;
-	p->ts = now;
-	p->next = NONE;
 	p->flags &= ~PF_MARK;
 	if ((p->flags & PF_ECN) == 1 || (p->flags & PF_ECN) == 3)
 		p->flags |= PF_L4S;
 	else
 		p->flags &= ~PF_L4S;
+	q->link[id] = (u32)p->flags << 24 | (p->len & 0xfffu) << 12;
+	r->when = (now & ~0xffu) | p->tx;
 	q->st.enq++;
 
 	/* ACK filter: an older pure ACK of the same flow at the tail is replaced by this one */
-	if (q->ackf && (p->flags & PF_PACK) && f->tail != NONE) {
-		u32 t = f->tail;
-		struct aqm_pkt *o = QP(q, t);
+	if (q->ackf && (p->flags & PF_PACK)) {
+		u32 t = f->tail, l = t != NONE ? q->link[t] : 0;
 
-		if ((o->flags & PF_PACK) && o->sig == p->sig && (s32)(p->ack - o->ack) > 0) {
+		r->ack = p->ack;
+		r->sig = p->sig;
+		if ((l & PF_PACK << 24) && QP(q, t)->sig == p->sig && (s32)(p->ack - QP(q, t)->ack) > 0) {
 			if (f->tail_prev == NONE)
 				f->head = id;
 			else
-				QP(q, f->tail_prev)->next = id;
+				link_to(q, f->tail_prev, id);
 			f->tail = id;
 			f->bytes += p->len;
-			f->bytes -= o->len;
-			o->next = NONE;
+			f->bytes -= l >> 12 & 0xfff;
+			note_fat(q, fi % AQM_NFLOW);
 			q->st.backlog++;	/* drop() takes the replaced one off again */
 			drop(q, t, DR_ACK);
 			return;
@@ -330,35 +446,36 @@ void aqm_enqueue(struct aqm *q, u32 id, u32 fi, u32 hi, u32 now)
 	if (f->tail == NONE) {
 		f->head = id;
 	} else {
-		QP(q, f->tail)->next = id;
+		link_to(q, f->tail, id);
 	}
 	f->tail_prev = f->tail;
 	f->tail = id;
 	if (!f->qlen)
 		q->nflows++;
 	f->qlen++;
+	if (f->list > 2)
+		q->kept_qlen++;
 	f->bytes += p->len;
 	q->st.backlog++;
 	if (q->st.backlog > q->st.max_backlog)
 		q->st.max_backlog = q->st.backlog;
+	note_fat(q, fi % AQM_NFLOW);
 
 	if (!f->list) {
-		struct aqm_host *h = &q->host[hi];
-
 		q->idle[fi % AQM_NFLOW / 32] &= ~(1u << fi % 32);
 		f->host = hi;
 		f->deficit = q->cfg->quantum;
-		flow_append(q, h, fi % AQM_NFLOW, 1);
-		if (!h->active) {
-			h->active = 1;
-			h->deficit = q->cfg->quantum;
-			host_append(q, hi);
-		}
+		flow_start(q, fi % AQM_NFLOW, 1);
 	}
-	if (q->st.backlog > q->cfg->cap)
+	if (q->st.backlog > q->cfg->cap) {
 		overflow(q);
-	else if ((q->cfg->feat & (F_ECN | F_OVLD_DROP)) && q->st.backlog > q->cfg->cap - (q->cfg->cap >> 2))
+		/* the cap is lower while a station is held: get there, not only stay where it was */
+		if (q->hold && q->st.backlog > q->cfg->cap)
+			overflow(q);
+	} else if ((q->cfg->feat & (F_ECN | F_OVLD_DROP)) && (f->list > 2 || !kept_most(q)) &&
+		 q->st.backlog > q->cfg->cap - (q->cfg->cap >> 2)) {
 		overload_signal(q, f);
+	}
 }
 
 /* --- dequeue ---------------------------------------------------------------------------------------------------- */
@@ -385,10 +502,10 @@ static u32 control_law(const struct aqm_cfg *c, u32 t, u32 count)
 	return t + (c->law[count < AQM_CTAB ? count : AQM_CTAB - 1] >> CLK_SHIFT);
 }
 
-static s32 should_drop(struct aqm *q, struct aqm_flow *f, u32 id, u32 now)
+static s32 should_drop(struct aqm *q, struct aqm_flow *f, u32 now)
 {
 	const struct aqm_cfg *c = q->cfg;
-	u32 sojourn = now - QP(q, id)->ts;
+	u32 sojourn = now - q->cur.ts;
 
 	if (sojourn < c->target || f->bytes <= c->mtu) {	/* f->bytes: what is left behind it, as Linux */
 		f->first_above = 0;
@@ -407,9 +524,9 @@ static s32 should_drop(struct aqm *q, struct aqm_flow *f, u32 id, u32 now)
 	return 1;
 }
 
-static s32 ecn_capable(struct aqm *q, u32 id)
+static s32 ecn_capable(struct aqm *q)
 {
-	return (q->cfg->feat & F_ECN) && (QP(q, id)->flags & PF_ECN);
+	return (q->cfg->feat & F_ECN) && (q->cur.flags & PF_ECN);
 }
 
 /* CoDel on one flow (RFC 8289 section 5.6, as Linux codel_dequeue()); NONE when the flow ran empty */
@@ -423,15 +540,16 @@ static u32 codel_dequeue(struct aqm *q, struct aqm_flow *f, u32 now)
 		f->dropping = 0;
 		return NONE;
 	}
+	load(q, id);
 	/* L4S: step marking on the sojourn time, never a CoDel drop */
-	if ((c->feat & F_L4S) && (QP(q, id)->flags & PF_L4S)) {
-		if (now - QP(q, id)->ts > c->l4s_step && (QP(q, id)->flags & PF_ECN) != 3) {
-			QP(q, id)->flags |= PF_MARK;
+	if ((c->feat & F_L4S) && (q->cur.flags & PF_L4S)) {
+		if (now - q->cur.ts > c->l4s_step && (q->cur.flags & PF_ECN) != 3) {
+			q->cur.flags |= PF_MARK;
 			q->st.mark_l4s++;
 		}
 		return id;
 	}
-	d = should_drop(q, f, id, now);
+	d = should_drop(q, f, now);
 	if (f->dropping) {
 		if (!d) {
 			f->dropping = 0;
@@ -439,8 +557,8 @@ static u32 codel_dequeue(struct aqm *q, struct aqm_flow *f, u32 now)
 			while (f->dropping && after_eq(q->clk, f->drop_next)) {
 				if (f->count < 0xffffu)
 					f->count++;
-				if (ecn_capable(q, id)) {
-					QP(q, id)->flags |= PF_MARK;
+				if (ecn_capable(q)) {
+					q->cur.flags |= PF_MARK;
 					q->st.mark_codel++;
 					f->drop_next = control_law(c, f->drop_next, f->count);
 					return id;
@@ -451,7 +569,8 @@ static u32 codel_dequeue(struct aqm *q, struct aqm_flow *f, u32 now)
 					f->dropping = 0;
 					return NONE;
 				}
-				if (!should_drop(q, f, id, now))
+				load(q, id);
+				if (!should_drop(q, f, now))
 					f->dropping = 0;
 				else
 					f->drop_next = control_law(c, f->drop_next, f->count);
@@ -460,15 +579,16 @@ static u32 codel_dequeue(struct aqm *q, struct aqm_flow *f, u32 now)
 	} else if (d) {
 		u32 delta;
 
-		if (ecn_capable(q, id)) {
-			QP(q, id)->flags |= PF_MARK;
+		if (ecn_capable(q)) {
+			q->cur.flags |= PF_MARK;
 			q->st.mark_codel++;
 		} else {
 			drop(q, id, DR_CODEL);
 			id = pop(q, f);
 			if (id == NONE)
 				return NONE;
-			should_drop(q, f, id, now);	/* as Linux: clears first_above if the queue is short now */
+			load(q, id);
+			should_drop(q, f, now);	/* as Linux: clears first_above if the queue is short now */
 		}
 		f->dropping = 1;
 		delta = (u32)f->count - f->lastcount;
@@ -511,6 +631,11 @@ u32 aqm_dequeue(struct aqm *q, u32 now)
 		list = h->new_head != NONE ? 1 : 2;
 		fi = list == 1 ? h->new_head : h->old_head;
 		f = &q->flow[fi];
+		if (q->hold >> f->sta & 1) {
+			flow_pop_head(q, h, list);
+			flow_keep(q, fi, list + 2);
+			continue;
+		}
 		if (f->deficit <= 0) {
 			f->deficit += c->quantum;
 			flow_pop_head(q, h, list);
@@ -529,12 +654,12 @@ u32 aqm_dequeue(struct aqm *q, u32 now)
 			}
 			continue;
 		}
-		f->deficit -= QP(q, id)->len;
-		h->deficit -= QP(q, id)->len;
+		f->deficit -= q->cur.len;
+		h->deficit -= q->cur.len;
 		q->st.backlog--;
 		q->st.deq++;
-		q->st.deq_bytes += QP(q, id)->len;
-		soj = now - QP(q, id)->ts;
+		q->st.deq_bytes += q->cur.len;
+		soj = now - q->cur.ts;
 		if (soj > q->st.sojourn_max)
 			q->st.sojourn_max = soj;
 		q->st.sojourn_sum += soj >> 8;
@@ -550,6 +675,7 @@ u32 aqm_flush_one(struct aqm *q)
 	for (i = 0; i < AQM_NFLOW; i++) {
 		id = pop(q, &q->flow[i]);
 		if (id != NONE) {
+			load(q, id);
 			q->st.backlog--;
 			return id;
 		}
