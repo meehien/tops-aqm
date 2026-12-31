@@ -57,8 +57,8 @@ struct aqm_flow {
 	u8 dropping;
 	s32 deficit;
 	u32 bytes;
-	u32 first_above;	/* 0 = not above target */
-	u32 drop_next;
+	u32 first_above;	/* CoDel clock; 0 = not above target */
+	u32 drop_next;		/* CoDel clock */
 	u16 count, lastcount;
 	u16 host;
 	u16 ovl;	/* F_OVLD_DROP: no new overload drop as long as this frame (behind the last dropped head) is the head */
@@ -104,6 +104,7 @@ struct aqm {
 	u32 nflows;	/* flows holding at least one frame */
 	u32 ackf;	/* ACK filter on for this direction */
 	const struct aqm_cfg *cfg;
+	u32 clk, clk_last, clk_rem;	/* CoDel clock: units of 1024 cycles, wraps after 91 minutes; aqm_tick() */
 	struct aqm_stats st;
 	void (*drop)(void *ctx, u32 id, u32 reason);
 	void *ctx;
@@ -117,6 +118,8 @@ void aqm_init(struct aqm *q, const struct aqm_cfg *c, u32 ackf, void (*drop)(voi
 /* the caller fills pkt[id].len, .flags, .ack, .sig, .tx first */
 void aqm_pool(struct aqm *q, void *base, u32 shift, u32 n);
 void aqm_enqueue(struct aqm *q, u32 id, u32 flow, u32 host, u32 now);
+/* moves the CoDel clock on; every aqm_dequeue() does, and the caller at least every 5 s while the queue is empty */
+void aqm_tick(struct aqm *q, u32 now);
 /* next frame to send, or AQM_NONE; PF_MARK set in its flags when it must leave with CE */
 u32 aqm_dequeue(struct aqm *q, u32 now);
 /* everything still queued, without AQM (stop) */
