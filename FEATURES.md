@@ -15,3 +15,6 @@
 | reproducible images (SOURCE_DATE_EPOCH in the image header) | done | #1 |
 | upload drops instead of marking (feature bit 32), for ISPs that clear ECN on outgoing packets | done | #2 |
 | frames below 60 bytes (a short frame whose VLAN tag the PPE took off) are padded, not dropped | done | #3 |
+| a CoDel clock that does not wrap within seconds | done | #5 |
+| a queue of its own for each flow while there is one (32 places from its hash on) | done | #6 |
+| a Wi-Fi download keeps its info words in front of a short frame for the WAN port | done | #4 |
