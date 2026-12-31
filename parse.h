@@ -129,7 +129,7 @@ static inline void classify(struct frame *f, u32 dir_up, u32 tops_entry, u32 foe
 	}
 	n = mix(sa ^ mix(da ^ proto) ^ ((sport << 16) | dport));
 	m->flow = n % AQM_NFLOW;
-	m->sig = (n >> 16) ^ n;
+	m->sig = n >> 16;
 	if (proto != 6 && proto != 17)
 		return;
 	if (proto == 6 && l4 + 20 <= 4 * PW) {

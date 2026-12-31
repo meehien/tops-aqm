@@ -412,6 +412,8 @@ static inline void post_rx(u32 d, u32 buf)
 #define S_SC_RATE	15	/* the rate in use, kbit/s */
 #define S_SC_MARKOVER	16	/* CE marks above three quarters of the cap (aqm_stats.mark_over) */
 #define S_SC_HPERR	17	/* DRAM mode: write-backs of a marked head not done in time (frame sent unmarked) */
+#define S_SC_MOVED	18	/* aqm_stats.moved and .shared: only where frames waited */
+#define S_SC_SHARED	19
 /* management */
 #define S_TX_SENT	0
 #define S_TX_DONE	1
@@ -780,7 +782,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 	aqm_init(q, ac, CFG->feat & (d ? F_ACKF_DOWN : F_ACKF_UP), on_drop, &sc);
 	if (POOL->dram)		/* 4096 records do not fit in the DTCM: in the packet SRAM, shared by both schedulers */
 		aqm_pool(q, (void *)DREC, 4, DNID);
-	for (k = 0; k <= S_SC_HPERR; k++)
+	for (k = 0; k <= S_SC_SHARED; k++)
 		wr(st + 4 * k, 0);
 	pacer_init(&pc, rate, ccount());
 	wr(C_BACKLOG(d), 0);
@@ -834,7 +836,7 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 				p->tx = dest | ((qid == 0xff ? (w2 >> 20) & 0xf : qid & 0xf) << 4);
 				if (!l3)
 					p->flags &= ~(PF_ECN | PF_PACK);
-				aqm_enqueue(q, id, w1 & 0xff, (w1 >> 8) & 0xff, now);
+				aqm_enqueue(q, id, aqm_flow(q, w1 & 0xff, w1 >> 16), (w1 >> 8) & 0xff, now);
 				rt[c]++;
 			}
 			wr(RXQ_T(c, d), rt[c]);
@@ -884,6 +886,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 			wr(st + 4 * S_SC_RATE, rate);
 			wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
 			wr(st + 4 * S_SC_HPERR, hperr);
+			wr(st + 4 * S_SC_MOVED, q->st.moved);
+			wr(st + 4 * S_SC_SHARED, q->st.shared);
 			if (ep != epoch) {
 				epoch = ep;
 				q->st.sojourn_max = 0;
@@ -922,6 +926,8 @@ static void sched_core(u32 core, u32 d, u32 *wl)
 		wr(st + 4 * S_SC_RATE, rate);
 		wr(st + 4 * S_SC_MARKOVER, q->st.mark_over);
 		wr(st + 4 * S_SC_HPERR, hperr);
+		wr(st + 4 * S_SC_MOVED, q->st.moved);
+		wr(st + 4 * S_SC_SHARED, q->st.shared);
 	}
 }
 
@@ -1550,6 +1556,7 @@ static void stats(void)
 	OUTW[122] = rd(STATS(3) + 4 * S_SC_HPERR);
 	OUTW[123] = rd(STATS(0) + 4 * S_RX_LATE);	/* frames after the stop, dropped: RX cores 0/1 */
 	OUTW[124] = rd(STATS(1) + 4 * S_RX_LATE);
+	OUTW[125] = rd(STATS(2) + 4 * S_SC_SHARED) + rd(STATS(3) + 4 * S_SC_SHARED);	/* frames in a shared flow queue */
 	/* head copies that did not fit their frame (both RX cores), and of those, fixed by a second copy */
 	OUTW[102] = rd(STATS(0) + 4 * S_RX_STALE) + rd(STATS(1) + 4 * S_RX_STALE);
 	OUTW[103] = rd(STATS(0) + 4 * S_RX_STALEFIX) + rd(STATS(1) + 4 * S_RX_STALEFIX);
